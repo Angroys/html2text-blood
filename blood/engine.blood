@@ -1,0 +1,241 @@
+/// The converter's state, its options and the calls it makes to Python.
+namespace h2t
+
+/// The one way out to Python: function addresses handed over by the wrapper.
+pub extern service Py {
+    /// PyUnicode_DecodeUTF8(bytes, length, errors): the new string.
+    @indirect fn text(f: u64, d: [u8], errors: u64) -> u64;
+    /// PyBytes_FromStringAndSize(bytes, length)
+    @indirect fn bytes(f: u64, d: [u8]) -> u64;
+    /// PyLong_FromLongLong(value)
+    @indirect fn int(f: u64, v: i64) -> u64;
+    /// PyErr_SetNone(type)
+    @indirect fn raise(f: u64, kind: u64);
+    /// The callback: the Python object, an operation, two numbers and a stream. Negative: an exception.
+    @indirect fn call(f: u64, obj: u64, op: i64, x: i64, y: i64, d: [u8]) -> i64;
+}
+
+/// The addresses above.
+@derive(Copy)
+pub struct Fns { pub text: u64, pub bytes: u64, pub int: u64, pub raise: u64, pub call: u64, pub kind: u64, pub errors: u64 }
+
+// Methods that Python overrides: the engine calls them there. The numbers are also the operations of Py.call.
+pub const H_O: u64 = 0
+pub const H_OUT: u64 = 1
+pub const H_P: u64 = 2
+pub const H_PBR: u64 = 3
+pub const H_SOFT: u64 = 4
+pub const H_TAG: u64 = 5
+pub const H_DATA: u64 = 6
+pub const H_CHARREF: u64 = 7
+pub const H_ENTREF: u64 = 8
+pub const H_HCHARREF: u64 = 9
+pub const H_HENTREF: u64 = 10
+pub const H_START: u64 = 11
+pub const H_END: u64 = 12
+pub const H_STARTEND: u64 = 13
+pub const H_PREV: u64 = 14
+pub const H_EMPH: u64 = 15
+pub const H_NEST: u64 = 16
+pub const H_COMMENT: u64 = 17
+pub const H_DECL: u64 = 18
+pub const H_PI: u64 = 19
+pub const H_UNKNOWN: u64 = 20
+pub const H_CALLBACK: u64 = 21
+
+pub struct Opts {
+    pub unicode_snob: bool
+    pub escape_snob: bool
+    pub links_each_paragraph: bool
+    pub skip_internal_links: bool
+    pub inline_links: bool
+    pub protect_links: bool
+    pub ignore_links: bool
+    pub ignore_mailto_links: bool
+    pub ignore_images: bool
+    pub images_as_html: bool
+    pub images_to_alt: bool
+    pub images_with_size: bool
+    pub ignore_emphasis: bool
+    pub bypass_tables: bool
+    pub ignore_tables: bool
+    pub google_doc: bool
+    pub single_line_break: bool
+    pub use_automatic_links: bool
+    pub hide_strikethrough: bool
+    pub mark_code: bool
+    pub backquote_code_style: bool
+    pub wrap_list_items: bool
+    pub wrap_links: bool
+    pub wrap_tables: bool
+    pub pad_tables: bool
+    pub include_sup_sub: bool
+    pub convert_charrefs: bool
+    pub scripting: bool
+    pub body_width: i64
+    pub google_list_indent: i64
+    /// sys.get_int_max_str_digits()
+    pub digits: u64
+    pub ul_item_mark: Vec<u8>
+    pub emphasis_mark: Vec<u8>
+    pub strong_mark: Vec<u8>
+    pub image_alt: Vec<u8>
+    pub open_quote: Vec<u8>
+    pub close_quote: Vec<u8>
+    pub baseurl: Vec<u8>
+    /// Bit i: string option i is not a string.
+    pub bad: u64
+    pub marker: Vec<u8>
+    pub bold: Vec<Vec<u8>>
+    pub cdata: Vec<Vec<u8>>
+    pub rcdata: Vec<Vec<u8>>
+    /// The dicts of config and utils, if they are not what they were: UNIFIABLE, unifiable_n and
+    /// control_character_replacements.
+    pub own_tables: bool
+    pub unifiable: Dict
+    pub unifiable_n: Dict
+    pub controls: Dict
+}
+
+pub struct Anchor { pub attrs: Dict, pub count: i64, pub outcount: i64, pub hash: u64 }
+/// An open list; kind 1 is "ul", 2 is "ol".
+pub struct Item { pub kind: u8, pub num: Int }
+pub struct Open { pub tag: Vec<u8>, pub attrs: Dict, pub style: Dict }
+
+pub struct Eng {
+    pub fns: Fns
+    /// Where the engine is kept between calls.
+    pub handle: u64
+    /// The Python object of the running call.
+    pub obj: u64
+    pub hooks: u64
+    pub seed: u64
+    pub c: Opts
+    /// What an error is about.
+    pub pay: std.bytes.Bytes
+    /// What Python answered to the last call.
+    pub reply: Vec<u8>
+    pub reply_none: bool
+
+    // The output: outtextlist is `out`, cut at `ends`.
+    pub out: std.bytes.Bytes
+    pub ends: Vec<u64>
+
+    pub quiet: i64
+    pub p_p: i64
+    pub outcount: i64
+    pub start: bool
+    pub space: bool
+    pub a: Vec<Anchor>
+    pub astack: Vec<Option<Dict>>
+    pub has_auto: bool
+    pub auto: std.bytes.Bytes
+    pub empty_link: bool
+    pub acount: i64
+    pub list: Vec<Item>
+    pub blockquote: i64
+    pub pre: bool
+    pub startpre: bool
+    pub pre_indent: std.bytes.Bytes
+    pub list_code_indent: std.bytes.Bytes
+    pub code: bool
+    pub quote: bool
+    pub br_toggle: std.bytes.Bytes
+    pub last_nl: bool
+    pub last_list: bool
+    pub style: i64
+    pub sheet: Sheet
+    pub tag_stack: Vec<Open>
+    pub emphasis: i64
+    pub drop_white_space: i64
+    pub inheader: bool
+    pub has_title: bool
+    pub abbr_title: std.bytes.Bytes
+    pub has_abbr: bool
+    pub abbr_data: std.bytes.Bytes
+    pub abbrs: Dict
+    pub stressed: bool
+    pub was_stressed: bool
+    pub prec: std.bytes.Bytes
+    pub tag: std.bytes.Bytes
+    pub split_next_td: bool
+    pub td_count: i64
+    pub table_start: bool
+
+    // The HTML parser.
+    pub raw: std.bytes.Bytes
+    pub pend: std.bytes.Bytes
+    pub pend_len: u64
+    pub need: u64
+    pub busy: bool
+    pub lasttag: std.bytes.Bytes
+    pub has_cdata: bool
+    pub cdata: std.bytes.Bytes
+    pub escapable: bool
+    /// The text ends at "&" as well as at the closing tag.
+    pub cdata_amp: bool
+    pub support_cdata: bool
+    pub lineno: i64
+    pub offset: i64
+    /// How far lineno and offset have been counted, and the current place.
+    pub counted: u64
+    pub here: u64
+    pub has_start: bool
+    pub start_at: Sp
+    pub start_text: std.bytes.Bytes
+    pub spans: Vec<Ent>
+    /// Buffers that are used again and again.
+    pub b1: std.bytes.Bytes
+    pub b2: std.bytes.Bytes
+    pub b3: std.bytes.Bytes
+    pub at: Dict
+}
+
+fn nob() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+pub fn Opts.new(seed: u64) -> Opts {
+    Opts {
+        unicode_snob: false, escape_snob: false, links_each_paragraph: false, skip_internal_links: true, inline_links: true,
+        protect_links: false, ignore_links: false, ignore_mailto_links: false, ignore_images: false, images_as_html: false,
+        images_to_alt: false, images_with_size: false, ignore_emphasis: false, bypass_tables: false, ignore_tables: false,
+        google_doc: false, single_line_break: false, use_automatic_links: true, hide_strikethrough: false, mark_code: false,
+        backquote_code_style: false, wrap_list_items: false, wrap_links: true, wrap_tables: false, pad_tables: false,
+        include_sup_sub: false, convert_charrefs: false, scripting: false, body_width: 78, google_list_indent: 36, digits: 4300,
+        ul_item_mark: [], emphasis_mark: [], strong_mark: [], image_alt: [], open_quote: [], close_quote: [], baseurl: [],
+        bad: 0, marker: [], bold: [], cdata: [], rcdata: [], own_tables: false,
+        unifiable: Dict.new(seed), unifiable_n: Dict.new(seed), controls: Dict.new(seed),
+    }
+}
+pub fn Eng.new(fns: Fns, seed: u64, handle: u64) -> Eng {
+    Eng {
+        fns, handle, obj: 0, hooks: 0, seed, c: Opts.new(seed), pay: nob(), reply: [], reply_none: false, out: nob(), ends: [],
+        quiet: 0, p_p: 0, outcount: 0, start: true, space: false, a: [], astack: [], has_auto: false, auto: nob(),
+        empty_link: false, acount: 0, list: [], blockquote: 0, pre: false, startpre: false, pre_indent: nob(),
+        list_code_indent: nob(), code: false, quote: false, br_toggle: nob(), last_nl: false, last_list: false, style: 0,
+        sheet: Sheet.new(seed), tag_stack: [], emphasis: 0, drop_white_space: 0, inheader: false, has_title: false,
+        abbr_title: nob(), has_abbr: false, abbr_data: nob(), abbrs: Dict.new(seed), stressed: false, was_stressed: false,
+        prec: nob(), tag: nob(), split_next_td: false, td_count: 0, table_start: false, raw: nob(), pend: nob(),
+        pend_len: 0, need: 1, busy: false, lasttag: std.bytes.Bytes.from_vec(b"???"), has_cdata: false, cdata: nob(),
+        escapable: true, cdata_amp: false, support_cdata: true, lineno: 1, offset: 0, counted: 0, here: 0,
+        has_start: false, start_at: Sp { a: 0, b: 0 }, start_text: nob(), spans: [], b1: nob(), b2: nob(), b3: nob(),
+        at: Dict.new(seed),
+    }
+}
+
+@inline
+pub fn hooked(e: Eng, h: u64) -> bool { e.hooks != 0 && (e.hooks >> h) & 1 != 0 }
+
+/// Calls method `op` in Python. While it runs the engine lies where Python can reach it, so that the
+/// method can use this same object.
+pub fn ask(mut e: Eng, op: u64, x: i64, y: i64, d: [u8]) -> i64 needs { Py } fails { Stop } {
+    let key = e.handle
+    let f = e.fns
+    let obj = e.obj
+    let mine = std.mem.replace(mut e, Eng.new(f, 0, 0))
+    if std.hot.try_box_put<Eng>(key, move mine) is .Some(_) { fail Stop { code: E_GONE } }
+    let r = Py.call(f.call, obj, op.to_i64(), x, y, d)
+    let .Some(back) = std.hot.try_box_take<Eng>(key) else { fail Stop { code: E_GONE } }
+    e = move back
+    if r < 0 { fail Stop { code: E_PY } }
+    r
+}

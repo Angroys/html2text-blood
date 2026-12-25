@@ -1,0 +1,555 @@
+/// What Python calls: one engine per HTML2Text object behind a handle, and one entry for its operations.
+namespace h2t
+
+// Operations of h2t_op, besides the H_ numbers, which run the engine's own version of a method.
+pub const OP_HANDLE: u64 = 32
+pub const OP_FEED: u64 = 33
+pub const OP_CLOSE: u64 = 34
+pub const OP_FINISH: u64 = 35
+pub const OP_OPTWRAP: u64 = 36
+pub const OP_GOAHEAD: u64 = 37
+pub const OP_RESET: u64 = 38
+pub const OP_OPTIONS: u64 = 39
+pub const OP_TABLES: u64 = 40
+pub const OP_HOOKS: u64 = 41
+pub const OP_GET: u64 = 42
+pub const OP_SET: u64 = 43
+pub const OP_ERROR: u64 = 44
+pub const OP_REPLY: u64 = 45
+pub const OP_CDATA: u64 = 46
+pub const OP_PARSE: u64 = 47
+pub const OP_ORDER: u64 = 48
+
+@export("h2t_new")
+pub fn h2t_new(fns: Fns6, seed: u64) -> u64 {
+    let f = Fns { text: fns.text, bytes: fns.bytes, int: fns.int, raise: fns.raise, call: fns.call, kind: fns.kind, errors: fns.errors }
+    let .Ok(h) = std.hot.try_box_new_shared<Eng>(Eng.new(f, seed, 0)) else { return 0 }
+    if std.hot.try_box_take<Eng>(h) is .Some(e) {
+        let x = move e
+        x.handle = h
+        let _ = std.hot.try_box_put<Eng>(h, move x)
+    }
+    h
+}
+/// The addresses of Fns, as C lays them out.
+@repr(C)
+@derive(Copy)
+pub struct Fns6 { pub text: u64, pub bytes: u64, pub int: u64, pub raise: u64, pub call: u64, pub kind: u64, pub errors: u64 }
+
+@export("h2t_free")
+pub fn h2t_free(h: u64) { let _ = std.hot.try_box_drop<Eng>(h) }
+
+/// Runs operation `op` for `obj`: a new Python object, or 0 with a Python exception set.
+@export("h2t_op")
+pub fn h2t_op(h: u64, obj: u64, op: u64, x: i64, y: i64, d: [u8]) -> u64 {
+    provide { std.Unsafe } { provide { Py } { operate(h, obj, op, x, y, d) } }
+}
+fn operate(h: u64, obj: u64, op: u64, x: i64, y: i64, d: [u8]) -> u64 needs { Py } {
+    let .Some(got) = std.hot.try_box_take<Eng>(h) else { return 0 }
+    let e = move got
+    let f = e.fns
+    let caller = e.obj
+    e.obj = obj
+    let r = try run(mut e, op, x, y, d)
+    e.obj = caller
+    let v: u64 = 0
+    if r is .Ok(k) {
+        v = match k {
+            1 => Py.text(f.text, e.out, f.errors),
+            2 => Py.text(f.text, e.b1, f.errors),
+            3 => Py.bytes(f.bytes, e.b1),
+            _ => Py.int(f.int, k - 16),
+        }
+        if k == 1 {
+            // The text is Python's now; big buffers are not worth keeping.
+            if e.out.cap() > 65536 { e.out = std.bytes.Bytes.new() } else { e.out.clear() }
+        }
+    } else if r is .Err(s) {
+        let old = std.mem.take(mut e.pay)
+        e.pay.push_byte(s.code)
+        if s.code == E_INT || s.code == E_HEX || s.code == E_URL || s.code == E_KEY { e.pay.push_bytes(old) }
+        Py.raise(f.raise, f.kind)
+    }
+    let _ = std.hot.try_box_put<Eng>(h, move e)
+    v
+}
+
+/// Added to the code of an error that came after the whole document had been converted.
+const LATE: u8 = 64
+
+/// Answers of run(): 1 = the text e.out, 2 = the text e.b1, 3 = the bytes e.b1, k + 16 = the number k.
+const NOTHING: i64 = 16
+
+fn no(v: bool) -> i64 { if v { 17 } else { 16 } }
+
+fn run(mut e: Eng, op: u64, x: i64, y: i64, d: [u8]) -> i64 needs { Py } fails { Stop } {
+    let p: u64 = 0
+    if op == OP_HANDLE {
+        e.start = true
+        feed(mut e, d)?
+        close(mut e)?
+        finish(mut e)?
+        let r = try lay_out(mut e)
+        if r is .Err(x) {
+            e.out.clear()
+            fail Stop { code: x.code + LATE }
+        }
+        return 1
+    }
+    if op == H_DATA { do_data(mut e, d, x != 0)? }
+    else if op == H_O { do_o(mut e, d, x != 0, y)? }
+    else if op == H_OUT {
+        let n = e.out.len() + d.len()
+        e.out.push_bytes(d)
+        e.ends.push(n)
+        if d.len() != 0 { e.last_nl = d[d.len() - 1] == '\n' }
+    }
+    else if op == H_P { do_p(mut e) }
+    else if op == H_PBR { do_pbr(mut e) }
+    else if op == H_SOFT { do_soft_br(mut e)? }
+    else if op == H_TAG || op == H_START || op == H_STARTEND {
+        let name = next_text(d, mut p)
+        let at = Dict.new(e.seed)
+        next_dict(d, mut p, mut at)
+        if op == H_TAG { do_tag(mut e, name, mut at, x != 0)? } else if op == H_START { starttag(mut e, name, mut at)? }
+        // A caller sees what became of its dict: images get a "href" and links can get another one.
+        if op != H_TAG || !(same(name, "a") || same(name, "img") || hooked(e, H_CALLBACK)) { return NOTHING }
+        e.b1.clear()
+        put_dict(mut e.b1, at)
+        return 3
+    }
+    else if op == H_END { do_endtag(mut e, d)? }
+    else if op == H_CHARREF || op == H_ENTREF {
+        let t = std.bytes.Bytes.new()
+        if op == H_CHARREF { do_charref(mut e, mut t, d)? } else { do_entityref(mut e, mut t, d)? }
+        e.b1 = move t
+        return 2
+    }
+    else if op == H_HCHARREF { do_handle_ref(mut e, d, true)? }
+    else if op == H_HENTREF { do_handle_ref(mut e, d, false)? }
+    else if op == H_PREV {
+        let at = Dict.new(e.seed)
+        next_dict(d, mut p, mut at)
+        let i = do_previous(e, at)
+        return if i == NONE { NOTHING } else { NOTHING + 1 + i.to_i64() }
+    }
+    else if op == H_EMPH {
+        let s = Dict.new(e.seed)
+        let q = Dict.new(e.seed)
+        next_dict(d, mut p, mut s)
+        next_dict(d, mut p, mut q)
+        do_emphasis(mut e, x != 0, s, q)?
+    }
+    else if op == H_NEST {
+        let s = Dict.new(e.seed)
+        next_dict(d, mut p, mut s)
+        return NOTHING + do_nest_count(mut e, s)?
+    }
+    else if op == OP_FEED { feed(mut e, d)? }
+    else if op == OP_CLOSE { close(mut e)? }
+    else if op == OP_FINISH {
+        // The caller has closed the parser.
+        finish(mut e)?
+        return 1
+    }
+    else if op == OP_OPTWRAP {
+        let o = std.bytes.Bytes.with_capacity(d.len() + d.len() / 8)
+        optwrap(mut o, d, e.c.wrap(), e.c.ul_item_mark)?
+        e.b1 = move o
+        return 2
+    }
+    else if op == OP_GOAHEAD { parse_raw(mut e, x != 0)? }
+    else if op == OP_RESET { reset(mut e) }
+    else if op == OP_OPTIONS { options(mut e, x.to_u64(), d) }
+    else if op == OP_TABLES {
+        e.c.own_tables = d.len() != 0
+        e.c.unifiable.clear()
+        e.c.unifiable_n.clear()
+        e.c.controls.clear()
+        next_dict(d, mut p, mut e.c.unifiable)
+        next_dict(d, mut p, mut e.c.unifiable_n)
+        next_dict(d, mut p, mut e.c.controls)
+    }
+    else if op == OP_HOOKS { e.hooks = x.to_u64() }
+    else if op == OP_REPLY {
+        e.reply.clear()
+        e.reply.push_bytes(d)
+    }
+    else if op == OP_GET {
+        e.b1.clear()
+        return get(mut e, x)
+    }
+    else if op == OP_SET { set(mut e, x, y, d) }
+    else if op == OP_ERROR {
+        e.b1.clear()
+        e.b1.push_bytes(e.pay)
+        return 3
+    }
+    else if op == OP_CDATA {
+        if x == 0 { clear_cdata(mut e) } else if x < 3 { set_cdata(mut e, d, x == 2) } else { e.support_cdata = x == 4 }
+    }
+    else if op == OP_PARSE { return NOTHING + parse_at(mut e, x, y)? }
+    NOTHING
+}
+
+fn Opts.wrap(c: Opts) -> Wrap { Wrap { width: c.body_width, links: c.wrap_links, items: c.wrap_list_items, tables: c.wrap_tables, fences: c.backquote_code_style, bad: c.bad & 1 != 0 } }
+fn lay_out(mut e: Eng) fails { Stop } {
+    if e.c.body_width != 0 { wrap_out(mut e)? }
+    if !e.c.pad_tables { return }
+    let o = std.bytes.Bytes.with_capacity(e.out.len() + e.out.len() / 4)
+    pad_tables(mut o, e.out, e.c.marker, 1)?
+    e.out = move o
+}
+fn wrap_out(mut e: Eng) fails { Stop } {
+    let o = std.bytes.Bytes.with_capacity(e.out.len() + e.out.len() / 16 + 16)
+    optwrap(mut o, e.out, e.c.wrap(), e.c.ul_item_mark)?
+    e.out = move o
+}
+
+/// One of the parser's own steps on self.rawdata; `y` and the answer count characters, -1 is "not complete".
+fn parse_at(mut e: Eng, what: i64, y: i64) -> i64 needs { Py } fails { Stop } {
+    let raw = std.mem.take(mut e.raw)
+    let i = char_at(raw, y.to_u64())
+    if what == 7 {
+        // updatepos(i, j) with j in the reply.
+        let j = char_at(raw, next_number(e.reply))
+        move_pos(mut e, raw, i, j)
+        e.raw = move raw
+        return 0
+    }
+    let r = try step_at(mut e, raw, what, i)
+    let v: i64 = -1
+    if r is .Ok(k) { if k != NONE { v = chars(raw.view_range(0, k)).to_i64() } }
+    e.raw = move raw
+    let _ = r?
+    v
+}
+fn next_number(d: [u8]) -> u64 { std.num.max(parse_int(d, 0).small(), 0).to_u64() }
+fn step_at(mut e: Eng, d: [u8], what: i64, i: u64) -> u64 needs { Py } fails { Stop } {
+    let ok = if what == 0 || what == 6 { i + 1 < d.len() && ascii_alpha(d[i + 1]) } else if what == 1 { starts_at(d, i, "</") } else if what == 2 || what == 8 { starts_at(d, i, "<!--") } else if what == 3 { starts_at(d, i, "<?") } else if what == 4 { starts_at(d, i, "<!") } else { starts_at(d, i, "<!") || starts_at(d, i, "</") }
+    if !ok { fail Stop { code: E_ASSERT } }
+    if what == 0 { return parse_starttag(mut e, d, i)? }
+    if what == 1 { return parse_endtag(mut e, d, i)? }
+    if what == 2 || what == 8 { return parse_comment(mut e, d, i, what == 2)? }
+    if what == 3 { return parse_pi(mut e, d, i)? }
+    if what == 4 { return parse_declaration(mut e, d, i)? }
+    if what == 5 { return bogus(mut e, d, i)? }
+    let v: Vec<Ent> = []
+    let a: u64 = 0
+    let s = false
+    let end = scan_tag(d, i + 1, mut v, mut a, mut s)
+    if d[end - 1] == '>' { end } else { NONE }
+}
+
+fn texts(d: [u8], mut p: u64) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    let n = next_int(d, mut p)
+    let k: i64 = 0
+    while k < n {
+        v.push(std.bytes.Bytes.into_vec(copy(next_text(d, mut p))))
+        k += 1
+    }
+    v
+}
+fn one(d: [u8], mut p: u64) -> Vec<u8> { std.bytes.Bytes.into_vec(copy(next_text(d, mut p))) }
+
+/// The options: a bit for each flag, then a stream of the others.
+fn options(mut e: Eng, f: u64, d: [u8]) {
+    let p: u64 = 0
+    e.c.unicode_snob = f & 1 != 0
+    e.c.escape_snob = (f >> 1) & 1 != 0
+    e.c.links_each_paragraph = (f >> 2) & 1 != 0
+    e.c.skip_internal_links = (f >> 3) & 1 != 0
+    e.c.inline_links = (f >> 4) & 1 != 0
+    e.c.protect_links = (f >> 5) & 1 != 0
+    e.c.ignore_links = (f >> 6) & 1 != 0
+    e.c.ignore_mailto_links = (f >> 7) & 1 != 0
+    e.c.ignore_images = (f >> 8) & 1 != 0
+    e.c.images_as_html = (f >> 9) & 1 != 0
+    e.c.images_to_alt = (f >> 10) & 1 != 0
+    e.c.images_with_size = (f >> 11) & 1 != 0
+    e.c.ignore_emphasis = (f >> 12) & 1 != 0
+    e.c.bypass_tables = (f >> 13) & 1 != 0
+    e.c.ignore_tables = (f >> 14) & 1 != 0
+    e.c.google_doc = (f >> 15) & 1 != 0
+    e.c.single_line_break = (f >> 16) & 1 != 0
+    e.c.use_automatic_links = (f >> 17) & 1 != 0
+    e.c.hide_strikethrough = (f >> 18) & 1 != 0
+    e.c.mark_code = (f >> 19) & 1 != 0
+    e.c.backquote_code_style = (f >> 20) & 1 != 0
+    e.c.wrap_list_items = (f >> 21) & 1 != 0
+    e.c.wrap_links = (f >> 22) & 1 != 0
+    e.c.wrap_tables = (f >> 23) & 1 != 0
+    e.c.pad_tables = (f >> 24) & 1 != 0
+    e.c.include_sup_sub = (f >> 25) & 1 != 0
+    e.c.convert_charrefs = (f >> 26) & 1 != 0
+    e.c.scripting = (f >> 27) & 1 != 0
+    e.c.body_width = next_int(d, mut p)
+    e.c.google_list_indent = next_int(d, mut p)
+    e.c.digits = next_int(d, mut p).to_u64()
+    e.c.bad = next_int(d, mut p).to_u64()
+    e.c.ul_item_mark = one(d, mut p)
+    e.c.emphasis_mark = one(d, mut p)
+    e.c.strong_mark = one(d, mut p)
+    e.c.image_alt = one(d, mut p)
+    e.c.open_quote = one(d, mut p)
+    e.c.close_quote = one(d, mut p)
+    e.c.baseurl = one(d, mut p)
+    e.c.marker = one(d, mut p)
+    e.c.bold = texts(d, mut p)
+    e.c.cdata = texts(d, mut p)
+    e.c.rcdata = texts(d, mut p)
+}
+
+fn opt_text(mut e: Eng, has: bool, t: [u8]) -> i64 {
+    if has { put_item(mut e.b1, t) } else { put_none(mut e.b1) }
+    3
+}
+
+/// Attribute `x`: numbers from 0, strings from 32, structures from 48.
+fn get(mut e: Eng, x: i64) -> i64 {
+    match x {
+        0 => NOTHING + e.quiet,
+        1 => NOTHING + e.p_p,
+        2 => NOTHING + e.outcount,
+        3 => NOTHING + e.acount,
+        4 => NOTHING + e.blockquote,
+        5 => NOTHING + e.style,
+        6 => NOTHING + e.emphasis,
+        7 => NOTHING + e.drop_white_space,
+        8 => NOTHING + e.td_count,
+        9 => NOTHING + e.lineno,
+        10 => NOTHING + e.offset,
+        11 => no(e.start),
+        12 => no(e.space),
+        13 => no(e.empty_link),
+        14 => no(e.pre),
+        15 => no(e.startpre),
+        16 => no(e.code),
+        17 => no(e.quote),
+        18 => no(e.last_nl),
+        19 => no(e.last_list),
+        20 => no(e.inheader),
+        21 => no(e.stressed),
+        22 => no(e.was_stressed),
+        23 => no(e.split_next_td),
+        24 => no(e.table_start),
+        25 => no(e.escapable),
+        26 => no(e.support_cdata),
+        32 => opt_text(mut e, true, copy(e.pre_indent)),
+        33 => opt_text(mut e, true, copy(e.list_code_indent)),
+        34 => opt_text(mut e, true, copy(e.br_toggle)),
+        35 => opt_text(mut e, true, copy(e.prec)),
+        36 => opt_text(mut e, true, copy(e.tag)),
+        37 => opt_text(mut e, true, copy(e.raw)),
+        38 => opt_text(mut e, true, copy(e.lasttag)),
+        39 => opt_text(mut e, true, copy(e.pend)),
+        40 => opt_text(mut e, e.has_auto, copy(e.auto)),
+        41 => opt_text(mut e, e.has_title, copy(e.abbr_title)),
+        42 => opt_text(mut e, e.has_abbr, copy(e.abbr_data)),
+        43 => opt_text(mut e, e.has_cdata, copy(e.cdata)),
+        44 => opt_text(mut e, e.has_start, copy(e.start_text)),
+        48 => {
+            put_int(mut e.b1, e.ends.len().to_i64())
+            let s: u64 = 0
+            for i in e.ends {
+                put_item(mut e.b1, e.out.view_range(s, i))
+                s = i
+            }
+            3
+        },
+        49 => {
+            put_int(mut e.b1, e.a.len().to_i64())
+            for i in 0..e.a.len() {
+                put_dict(mut e.b1, e.a[i].attrs)
+                put_int(mut e.b1, e.a[i].count)
+                put_int(mut e.b1, e.a[i].outcount)
+            }
+            3
+        },
+        50 => {
+            put_int(mut e.b1, e.astack.len().to_i64())
+            for i in 0..e.astack.len() {
+                if e.astack[i] is .Some(t) { put_dict(mut e.b1, t) } else { put_none(mut e.b1) }
+            }
+            3
+        },
+        51 => {
+            put_int(mut e.b1, e.list.len().to_i64())
+            for i in 0..e.list.len() {
+                put_item(mut e.b1, if e.list[i].kind == 1 { "ul" } else { "ol" })
+                let t = std.bytes.Bytes.new()
+                e.list[i].num.push_to(mut t)
+                put_item(mut e.b1, t)
+            }
+            3
+        },
+        52 => {
+            put_sheet(mut e.b1, e.sheet)
+            3
+        },
+        53 => {
+            put_int(mut e.b1, e.tag_stack.len().to_i64())
+            for i in 0..e.tag_stack.len() {
+                put_item(mut e.b1, e.tag_stack[i].tag)
+                put_dict(mut e.b1, e.tag_stack[i].attrs)
+                put_dict(mut e.b1, e.tag_stack[i].style)
+            }
+            3
+        },
+        _ => {
+            put_dict(mut e.b1, e.abbrs)
+            3
+        },
+    }
+}
+
+fn fill(mut t: std.bytes.Bytes, d: [u8]) {
+    t.clear()
+    t.push_bytes(d)
+}
+
+/// Sets attribute `x` to the number `y` or to what the stream holds.
+fn set(mut e: Eng, x: i64, y: i64, d: [u8]) {
+    let p: u64 = 0
+    let on = y != 0
+    if x >= 32 && x < 48 {
+        let s = next_item(d, mut p)
+        let has = s.a != NONE
+        let t = if has { d[s.a..s.b] } else { d[0..0] }
+        match x {
+            32 => fill(mut e.pre_indent, t),
+            33 => fill(mut e.list_code_indent, t),
+            34 => fill(mut e.br_toggle, t),
+            35 => fill(mut e.prec, t),
+            36 => fill(mut e.tag, t),
+            37 => {
+                fill(mut e.raw, t)
+                e.need = 1
+            },
+            38 => fill(mut e.lasttag, t),
+            40 => {
+                e.has_auto = has
+                fill(mut e.auto, t)
+            },
+            41 => {
+                e.has_title = has
+                fill(mut e.abbr_title, t)
+            },
+            42 => {
+                e.has_abbr = has
+                fill(mut e.abbr_data, t)
+            },
+            44 => {
+                e.has_start = has
+                fill(mut e.start_text, t)
+            },
+            _ => {},
+        }
+        return
+    }
+    let n: i64 = if x >= 48 { next_int(d, mut p) } else { 0 }
+    let k: i64 = 0
+    match x {
+        0 => e.quiet = y,
+        1 => e.p_p = y,
+        2 => e.outcount = y,
+        3 => e.acount = y,
+        4 => e.blockquote = y,
+        5 => e.style = y,
+        6 => e.emphasis = y,
+        7 => e.drop_white_space = y,
+        8 => e.td_count = y,
+        9 => e.lineno = y,
+        10 => e.offset = y,
+        11 => e.start = on,
+        12 => e.space = on,
+        13 => e.empty_link = on,
+        14 => e.pre = on,
+        15 => e.startpre = on,
+        16 => e.code = on,
+        17 => e.quote = on,
+        18 => e.last_nl = on,
+        19 => e.last_list = on,
+        20 => e.inheader = on,
+        21 => e.stressed = on,
+        22 => e.was_stressed = on,
+        23 => e.split_next_td = on,
+        24 => e.table_start = on,
+        48 => {
+            e.out.clear()
+            e.ends.clear()
+            while k < n {
+                e.out.push_bytes(next_text(d, mut p))
+                let m = e.out.len()
+                e.ends.push(m)
+                k += 1
+            }
+        },
+        49 => {
+            e.a.clear()
+            while k < n {
+                let attrs = Dict.new(e.seed)
+                next_dict(d, mut p, mut attrs)
+                let count = next_int(d, mut p)
+                let outcount = next_int(d, mut p)
+                let h = href_hash(attrs)
+                e.a.push(Anchor { attrs: move attrs, count, outcount, hash: h })
+                k += 1
+            }
+        },
+        50 => {
+            e.astack.clear()
+            while k < n {
+                let q = p
+                if next_item(d, mut q).a == NONE {
+                    p = q
+                    e.astack.push(.None)
+                } else {
+                    let t = Dict.new(e.seed)
+                    next_dict(d, mut p, mut t)
+                    e.astack.push(.Some(move t))
+                }
+                k += 1
+            }
+        },
+        51 => {
+            e.list.clear()
+            while k < n {
+                let kind: u8 = if same(next_text(d, mut p), "ul") { 1 } else { 2 }
+                let num = parse_int(next_text(d, mut p), 0)
+                e.list.push(Item { kind, num: move num })
+                k += 1
+            }
+        },
+        52 => {
+            let s = Sheet.new(e.seed)
+            while k < n {
+                let name = next_text(d, mut p)
+                let t = Dict.new(e.seed)
+                next_dict(d, mut p, mut t)
+                s.put(name, move t)
+                k += 1
+            }
+            e.sheet = move s
+        },
+        53 => {
+            e.tag_stack.clear()
+            while k < n {
+                let tag = one(d, mut p)
+                let attrs = Dict.new(e.seed)
+                next_dict(d, mut p, mut attrs)
+                let style = Dict.new(e.seed)
+                next_dict(d, mut p, mut style)
+                e.tag_stack.push(Open { tag: move tag, attrs: move attrs, style: move style })
+                k += 1
+            }
+        },
+        54 => {
+            e.abbrs.clear()
+            p = 0
+            next_dict(d, mut p, mut e.abbrs)
+        },
+        _ => {},
+    }
+}

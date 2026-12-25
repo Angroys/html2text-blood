@@ -1,0 +1,2 @@
+/// The parsing and conversion core of html2text-blood, built as a C library.
+Package { name: "h2t", ffi: Ffi { symbols: ["h2t_*", "@indirect"] } }

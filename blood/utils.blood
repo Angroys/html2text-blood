@@ -1,0 +1,542 @@
+/// Markdown escaping, the small CSS reader, table padding and the paragraph wrapper.
+namespace h2t
+
+// ---- escaping ----
+
+/// \ [ ] ( )
+@inline
+fn md_link_char(b: u8) -> bool { b == '\\' || b == '[' || b == ']' || b == '(' || b == ')' }
+/// \ ` * _ { } [ ] ( ) # + - . !
+fn slash_char(b: u8) -> bool {
+    b == '\\' || b == '`' || b == '*' || b == '_' || b == '{' || b == '}' || b == '[' || b == ']' || b == '(' || b == ')' || b == '#' || b == '+' || b == '-' || b == '.' || b == '!'
+}
+/// The same without \ + - .
+fn snob_char(b: u8) -> bool { slash_char(b) && b != '\\' && b != '+' && b != '-' && b != '.' }
+
+pub fn escape_md(mut o: std.bytes.Bytes, d: [u8]) {
+    let s: u64 = 0
+    for i in 0..d.len() {
+        if md_link_char(d[i]) {
+            o.push_bytes(d[s..i])
+            o.push_byte('\\')
+            s = i
+        }
+    }
+    o.push_bytes(d[s..])
+}
+
+/// For a line that starts at `p`: where a backslash keeps it from being a list, or NONE. `next` is where
+/// the search for more lines goes on.
+fn line_mark(d: [u8], p: u64, mut next: u64) -> u64 {
+    let i = skip_space(d, p)
+    next = i
+    if i >= d.len() { return NONE }
+    let b = d[i]
+    if b == '+' || b == '-' {
+        if i + 1 < d.len() && ((b == '-' && d[i + 1] == '-') || is_space(decode(d, i + 1).c)) { return i }
+        return NONE
+    }
+    if b < 0x80 && !ascii_digit(b) { return NONE }
+    let q = i
+    while q < d.len() {
+        let c = decode(d, q)
+        if decimal(c.c) == 10 { break }
+        q += c.n
+    }
+    if q > i && q + 1 < d.len() && d[q] == '.' && is_space(decode(d, q + 1).c) { return q }
+    NONE
+}
+
+/// Appends escape_md_section(d) and says true, or says false if that is `d` itself.
+pub fn escape_section(mut o: std.bytes.Bytes, d: [u8], snob: bool) -> bool {
+    let s: u64 = 0
+    let next: u64 = 0
+    let mark = line_mark(d, 0, mut next)
+    let nl = find_byte(d, next, '\n')
+    let i: u64 = 0
+    let done = false
+    let busy = snob || find_byte(d, 0, '\\') != NONE
+    while true {
+        // The next place where a line may need a backslash.
+        while mark == NONE && nl != NONE {
+            mark = line_mark(d, nl + 1, mut next)
+            nl = find_byte(d, next, '\n')
+        }
+        let stop = if mark == NONE { d.len() } else { mark }
+        if busy {
+            while i < stop {
+                let b = d[i]
+                if (b == '\\' && i + 1 < d.len() && slash_char(d[i + 1])) || (snob && snob_char(b)) {
+                    o.push_bytes(d[s..i])
+                    o.push_byte('\\')
+                    s = i
+                    done = true
+                }
+                i += 1
+            }
+        }
+        if mark == NONE { break }
+        o.push_bytes(d[s..mark])
+        o.push_byte('\\')
+        s = mark
+        done = true
+        i = mark
+        mark = NONE
+    }
+    if done { o.push_bytes(d[s..]) }
+    done
+}
+
+// ---- CSS ----
+
+/// dumb_property_dict()
+pub fn property_dict(d: [u8], mut t: Dict) {
+    let s: u64 = 0
+    while true {
+        let e = find_byte(d, s, ';')
+        let end = if e == NONE { d.len() } else { e }
+        let c = find_byte(d[..end], s, ':')
+        if c != NONE {
+            let k = strip(d, Sp { a: s, b: c })
+            let v = strip(d, Sp { a: c + 1, b: end })
+            let ks = t.pool.len()
+            push_lower(mut t.pool, d[k.a..k.b])
+            let i = t.enter(ks)
+            let vs = t.pool.len()
+            push_lower(mut t.pool, d[v.a..v.b])
+            t.ents[i].vs = vs
+            t.ents[i].ve = t.pool.len()
+        }
+        if e == NONE { break }
+        s = e + 1
+    }
+}
+
+/// Selectors and the properties of each.
+pub struct Sheet { pub names: Dict, pub styles: Vec<Dict> }
+pub fn Sheet.new(seed: u64) -> Sheet { Sheet { names: Dict.new(seed), styles: [] } }
+pub fn Sheet.put(mut t: Sheet, k: [u8], move v: Dict) {
+    let i = t.names.entry(k)
+    if i < t.styles.len() { t.styles[i] = move v } else { t.styles.push(move v) }
+}
+pub fn put_sheet(mut o: std.bytes.Bytes, t: Sheet) {
+    put_int(mut o, t.styles.len().to_i64())
+    for i in 0..t.styles.len() {
+        put_item(mut o, t.names.key(i))
+        put_dict(mut o, t.styles[i])
+    }
+}
+
+/// style_def.update(dumb_css_parser(d))
+pub fn read_css(mut t: Sheet, d: [u8]) {
+    // "@import ...;" goes, and so does one that only appears when another has gone.
+    let x = std.bytes.Bytes.with_capacity(d.len() + 1)
+    let i: u64 = 0
+    let n = d.len()
+    while i <= n {
+        let b: u8 = if i < n { d[i] } else { ';' }
+        x.push_byte(b)
+        i += 1
+        if b == 't' && x.len() >= 7 && std.bytes.ends_with(x.view_of(), "@import") {
+            x.truncate(x.len() - 7)
+            let e = find_byte(d, i, ';')
+            i = if e == NONE { n + 1 } else { e + 1 }
+        }
+    }
+    let c: [u8] = x.view_of()
+    // One rule with more or less than one "{" spoils them all.
+    let found: Vec<(Sp, Sp)> = []
+    let s: u64 = 0
+    while true {
+        let e = find_byte(c, s, '}')
+        let end = if e == NONE { c.len() } else { e }
+        let o = find_byte(c[..end], s, '{')
+        if o != NONE {
+            if find_byte(c[..end], o + 1, '{') != NONE { return }
+            found.push((strip(c, Sp { a: s, b: o }), Sp { a: o + 1, b: end }))
+        }
+        if e == NONE { break }
+        s = e + 1
+    }
+    for f in found {
+        let p = Dict.new(t.names.seed)
+        property_dict(c[f.1.a..f.1.b], mut p)
+        t.put(c[f.0.a..f.0.b], move p)
+    }
+}
+
+/// element_style()
+pub fn element_style(at: Dict, sheet: Sheet, parent: Dict) -> Dict fails { Stop } {
+    let r = parent.clone()
+    let c = at.at("class")
+    if c != NONE {
+        if !at.has(c) { fail Stop { code: E_ASSERT } }
+        let d = at.val(c)
+        let p = skip_space(d, 0)
+        let sel = std.bytes.Bytes.new()
+        while p < d.len() {
+            let q = p
+            while q < d.len() {
+                let ch = decode(d, q)
+                if is_space(ch.c) { break }
+                q += ch.n
+            }
+            sel.clear()
+            sel.push_byte('.')
+            sel.push_bytes(d[p..q])
+            let i = sheet.names.at(sel.view_of())
+            if i != NONE { r.update(sheet.styles[i]) }
+            p = skip_space(d, q)
+        }
+    }
+    let s = at.at("style")
+    if s != NONE {
+        if !at.has(s) { fail Stop { code: E_ASSERT } }
+        property_dict(at.val(s), mut r)
+    }
+    r
+}
+/// Whether property `k` is there and is `v`.
+pub fn style_is(t: Dict, k: str, v: str) -> bool {
+    let i = t.at(k)
+    i != NONE && same(t.val(i), v)
+}
+/// 1 = "ul", 2 = "ol"
+pub fn list_style(t: Dict) -> u8 {
+    for v in ["disc", "circle", "square", "none"] { if style_is(t, "list-style-type", v) { return 1 } }
+    2
+}
+pub fn fixed_width(t: Dict) -> bool { style_is(t, "font-family", "courier new") || style_is(t, "font-family", "consolas") }
+/// Whether one of the emphasis properties is `v`.
+pub fn emphasised(t: Dict, v: [u8]) -> bool {
+    for k in ["text-decoration", "font-style", "font-weight"] {
+        let i = t.at(k)
+        if i != NONE && same(t.val(i), v) { return true }
+    }
+    false
+}
+/// list_numbering_start()
+pub fn numbering(at: Dict, limit: u64) -> Int fails { Stop } {
+    let i = at.at("start")
+    if i == NONE { return Int.zero() }
+    if !at.has(i) { fail Stop { code: E_ASSERT } }
+    let v = parse_int(at.val(i), limit)
+    if !v.ok { return Int.zero() }
+    v.step(false)
+    v
+}
+
+/// hn()
+@inline
+pub fn hn(tag: [u8]) -> u64 { if tag.len() == 2 && tag[0] == 'h' && tag[1] > '0' && tag[1] <= '9' { (tag[1] - '0').to_u64() } else { 0 } }
+
+// ---- tables ----
+
+/// The cells of a line, without the whitespace that ends each.
+fn cells(d: [u8], l: Sp, mut v: Vec<Sp>) {
+    v.clear()
+    let s = l.a
+    while true {
+        let e = find_byte(d[..l.b], s, '|')
+        let end = if e == NONE { l.b } else { e }
+        v.push(Sp { a: s, b: back_space(d, s, end) })
+        if e == NONE { break }
+        s = e + 1
+    }
+}
+/// set(line.strip()) == set("-|")
+fn is_rule(d: [u8], l: Sp) -> bool {
+    let s = strip(d, l)
+    let bar = false
+    let dash = false
+    for b in d[s.a..s.b] { if b == '-' { dash = true } else if b == '|' { bar = true } else { return false } }
+    bar && dash
+}
+
+/// reformat_table(): the new lines, with line breaks between them or `framed` as the items of a stream.
+pub fn table(mut o: std.bytes.Bytes, d: [u8], lines: [Sp], margin: i64, framed: bool) fails { Stop } {
+    if lines.len() == 0 { fail Stop { code: E_INDEX } }
+    let width: Vec<i64> = []
+    let cs: Vec<Sp> = []
+    cells(d, lines[0], mut cs)
+    for c in cs { width.push(chars(d[c.a..c.b]).to_i64() + margin) }
+    for l in lines {
+        cells(d, l, mut cs)
+        for i in 0..std.num.max(cs.len(), width.len()) {
+            let n = (if i < cs.len() { chars(d[cs[i].a..cs[i].b]).to_i64() } else { 0 }) + margin
+            if i >= width.len() { width.push(n) } else if n > width[i] { width[i] = n }
+        }
+    }
+    for k in 0..lines.len() {
+        if k != 0 && !framed { o.push_byte('\n') }
+        let at = o.len()
+        if framed { o.push_u32_le(0) }
+        cells(d, lines[k], mut cs)
+        let fill: u8 = if is_rule(d, lines[k]) { '-' } else { ' ' }
+        o.push_byte('|')
+        o.push_byte(fill)
+        for i in 0..cs.len() {
+            if i != 0 { o.push_byte('|') }
+            let w = d[cs[i].a..cs[i].b]
+            o.push_bytes(w)
+            let n = width[i] - chars(w).to_i64()
+            if n > 0 { for _ in 0..n.to_u64() { o.push_byte(fill) } }
+        }
+        o.push_byte('|')
+        if framed {
+            let n = (o.len() - at - 4).to_u32()
+            o.put_u32_le(at, n)
+        }
+    }
+}
+
+/// pad_tables_in_text()
+pub fn pad_tables(mut o: std.bytes.Bytes, d: [u8], marker: [u8], margin: i64) fails { Stop } {
+    let open = false
+    let first = true
+    let rows: Vec<Sp> = []
+    let s: u64 = 0
+    let m = find(d, 0, marker)
+    while true {
+        let e = find_byte(d, s, '\n')
+        let end = if e == NONE { d.len() } else { e }
+        if m != NONE && m < s { m = find(d, s, marker) }
+        if m != NONE && m + marker.len() <= end {
+            open = !open
+            if !open {
+                if !first { o.push_byte('\n') }
+                first = false
+                table(mut o, d, rows, margin, false)?
+                rows.clear()
+                o.push_byte('\n')
+            }
+        } else if open { rows.push(Sp { a: s, b: end }) } else {
+            if !first { o.push_byte('\n') }
+            first = false
+            o.push_bytes(d[s..end])
+        }
+        if e == NONE { break }
+        s = e + 1
+    }
+}
+
+// ---- wrapping ----
+
+/// config.RE_LINK.search(): "[..](..)", "[..] (..)" or "[..]:"
+fn has_link(d: [u8]) -> bool {
+    let o = find_byte(d, 0, '[')
+    if o == NONE { return false }
+    let close = std.bytes.rfind_byte(d, ')') ?? 0
+    let c = find_byte(d, o, ']')
+    while c != NONE && c + 1 < d.len() {
+        let b = d[c + 1]
+        if b == ':' { return true }
+        if b == '(' && c + 1 < close { return true }
+        if b == ' ' && c + 2 < close && d[c + 2] == '(' { return true }
+        c = find_byte(d, c + 1, ']')
+    }
+    false
+}
+
+/// skipwrap(), for a paragraph that is not empty.
+pub fn skipwrap(d: [u8], links: bool, items: bool, tables: bool) -> bool {
+    if !links && has_link(d) { return true }
+    if starts_at(d, 0, "    ") || d[0] == '\t' { return true }
+    let p = skip_space(d, 0)
+    let s = d[p..]
+    if starts_at(s, 0, "--") && s.len() > 2 && s[2] != '-' { return false }
+    if s.len() != 0 && (s[0] == '-' || s[0] == '*') && !starts_at(s, 0, "**") { return !items }
+    if !tables && find(d, 0, " | ") != NONE { return true }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = decode(s, i)
+        if decimal(c.c) == 10 { break }
+        i += c.n
+    }
+    if i > 0 && i + 1 < s.len() && s[i] == '.' && is_space(decode(s, i + 1).c) { return true }
+    s.len() > 1 && (s[0] == '-' || s[0] == '*' || s[0] == '+') && is_space(decode(s, 1).c)
+}
+
+fn punct_or_word(c: u32) -> bool {
+    c == '!' || c == '"' || c == '\'' || c == '&' || c == '.' || c == ',' || c == '?' || is_word(c)
+}
+/// Past a run of two or more dashes at `p` that a word character follows, or NONE.
+fn em_dash(d: [u8], p: u64) -> u64 {
+    let q = p
+    while q < d.len() && d[q] == '-' { q += 1 }
+    if q - p >= 2 && q < d.len() && is_word(decode(d, q).c) { q } else { NONE }
+}
+/// The dash at `q` splits a word: two letters, or letter-dash-letter, before it, and letters after it.
+fn splits(d: [u8], q: u64) -> bool {
+    if q == 0 || q + 1 >= d.len() { return false }
+    let a = before(d, q)
+    if !is_letter(a.c) || q == a.n { return false }
+    let b = before(d, q - a.n)
+    if !is_letter(b.c) {
+        if b.c != '-' || q - a.n - 1 == 0 { return false }
+        if !is_letter(before(d, q - a.n - 1).c) { return false }
+    }
+    let c = decode(d, q + 1)
+    if !is_letter(c.c) { return false }
+    let n = q + 1 + c.n
+    if n < d.len() && d[n] == '-' { n += 1 }
+    n < d.len() && is_letter(decode(d, n).c)
+}
+/// The end of the piece that starts at `p`, as textwrap cuts text whose only whitespace is " ".
+fn piece(d: [u8], p: u64) -> u64 {
+    let n = d.len()
+    let q = p
+    if d[p] == ' ' {
+        while q < n && d[q] == ' ' { q += 1 }
+        return q
+    }
+    if d[p] == '-' && p > 0 && punct_or_word(before(d, p).c) {
+        q = em_dash(d, p)
+        if q != NONE { return q }
+    }
+    q = p + decode(d, p).n
+    while q < n {
+        let b = d[q]
+        if b == ' ' { return q }
+        if b == '-' {
+            if splits(d, q) { return q + 1 }
+            if q + 1 < n && d[q + 1] == '-' && punct_or_word(before(d, q).c) && em_dash(d, q) != NONE { return q }
+        }
+        q += 1
+    }
+    q
+}
+
+/// str.expandtabs(8), then every other ASCII whitespace as " ".
+fn munge(mut o: std.bytes.Bytes, d: [u8]) {
+    let col: u64 = 0
+    for b in d {
+        if b == '\t' {
+            let k: u64 = 8 - col % 8
+            for _ in 0..k { o.push_byte(' ') }
+            col += k
+        } else if b == '\r' || b == '\n' {
+            o.push_byte(' ')
+            col = 0
+        } else {
+            o.push_byte(if b == 11 || b == 12 { ' ' } else { b })
+            if !cont(b) { col += 1 }
+        }
+    }
+}
+
+/// "\n".join(textwrap.wrap(d, width, break_long_words=False, subsequent_indent=indent))
+pub fn wrap(mut o: std.bytes.Bytes, src: [u8], width: i64, indent: str, mut tmp: std.bytes.Bytes) fails { Stop } {
+    if width <= 0 { fail Stop { code: E_WIDTH } }
+    let plain = true
+    // ASCII without the odd characters that strip() also takes.
+    let ascii = true
+    for b in src {
+        if b < 32 {
+            if b >= 28 { ascii = false } else if b >= 9 && b <= 13 { plain = false }
+        } else if b >= 128 { ascii = false }
+    }
+    if !plain {
+        tmp.clear()
+        munge(mut tmp, src)
+    }
+    let d: [u8] = if plain { src } else { tmp.view_of() }
+    let n = d.len()
+    if ascii && n.to_i64() <= width {
+        let e = n
+        while e > 0 && d[e - 1] == ' ' { e -= 1 }
+        o.push_bytes(d[..e])
+        return
+    }
+    let first = true
+    let p: u64 = 0
+    let q = if n > 0 { piece(d, 0) } else { 0 }
+    while p < n {
+        let room = if first { width } else { width - indent.len().to_i64() }
+        if !first && blank(d, p, q, ascii) {
+            p = q
+            if p < n { q = piece(d, p) }
+        }
+        let s = p
+        let last = p
+        let cur: i64 = 0
+        let long = false
+        while p < n {
+            let l = (if ascii { q - p } else { chars(d[p..q]) }).to_i64()
+            if cur + l > room {
+                long = l > room
+                break
+            }
+            cur += l
+            last = p
+            p = q
+            if p < n { q = piece(d, p) }
+        }
+        if long && p == s {
+            last = p
+            p = q
+            if p < n { q = piece(d, p) }
+        }
+        let e = if p > s && blank(d, last, p, ascii) { last } else { p }
+        if e > s {
+            if !first {
+                o.push_byte('\n')
+                o.push_str(indent)
+            }
+            first = false
+            o.push_bytes(d[s..e])
+        }
+    }
+}
+/// d[p..q].strip() == ""
+fn blank(d: [u8], p: u64, q: u64, ascii: bool) -> bool { d[p] == ' ' || (!ascii && skip_space(d[..q], p) >= q) }
+
+/// What optwrap() looks at.
+@derive(Copy)
+pub struct Wrap { pub width: i64, pub links: bool, pub items: bool, pub tables: bool, pub fences: bool, pub bad: bool }
+
+/// HTML2Text.optwrap(), for a width that is not 0.
+pub fn optwrap(mut o: std.bytes.Bytes, d: [u8], w: Wrap, item: [u8]) fails { Stop } {
+    let tmp = std.bytes.Bytes.new()
+    let newlines: u64 = 0
+    let code = false
+    let s: u64 = 0
+    while true {
+        let e = find_byte(d, s, '\n')
+        let end = if e == NONE { d.len() } else { e }
+        let para = d[s..end]
+        if w.fences && starts_at(para, skip_space(para, 0), "```") { code = !code }
+        if code {
+            o.push_bytes(para)
+            o.push_byte('\n')
+        } else if para.len() == 0 {
+            if newlines < 2 {
+                o.push_byte('\n')
+                newlines += 1
+            }
+        } else if !skipwrap(para, w.links, w.items, w.tables) {
+            if w.bad { fail Stop { code: E_TYPE } }
+            let indent = if starts_at(para, 0, "  ") && starts_at(para, 2, item) { "    " } else if starts_at(para, 0, "> ") { "> " } else { "" }
+            wrap(mut o, para, w.width, indent, mut tmp)?
+            if std.bytes.ends_with(para, "  ") {
+                o.push_str("  \n")
+                newlines = 1
+            } else if indent.len() != 0 {
+                o.push_byte('\n')
+                newlines = 1
+            } else {
+                o.push_str("\n\n")
+                newlines = 2
+            }
+        } else {
+            let c = decode(para, 0)
+            if !(is_space(c.c) && c.n < para.len() && para[c.n] == '+') {
+                o.push_bytes(para)
+                o.push_byte('\n')
+                newlines = 1
+            }
+        }
+        if e == NONE { break }
+        s = e + 1
+    }
+}

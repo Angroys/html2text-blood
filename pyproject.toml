@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "html2text-blood"
+version = "2025.4.15"
+description = "html2text rewritten in Blood: turns HTML into Markdown text"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["COPYING", "AUTHORS"]
+requires-python = ">=3.9"
+
+[project.scripts]
+html2text-blood = "html2text_blood.cli:main"
+
+[tool.setuptools]
+packages = ["html2text_blood"]
+
+[tool.setuptools.package-data]
+html2text_blood = ["py.typed", "_core.*"]

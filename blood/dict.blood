@@ -1,0 +1,170 @@
+/// A small ordered dict of strings to strings or None: attributes, styles, abbreviations.
+namespace h2t
+
+@derive(Copy)
+pub struct Ent { pub ks: u64, pub ke: u64, pub vs: u64, pub ve: u64 }
+
+pub struct Dict {
+    pub pool: std.bytes.Bytes
+    pub ents: Vec<Ent>
+    /// An open hash table over `ents`, once there are many.
+    pub slots: Vec<u32>
+    pub seed: u64
+}
+
+const FEW: u64 = 16
+
+pub fn Dict.new(seed: u64) -> Dict { Dict { pool: std.bytes.Bytes.new(), ents: [], slots: [], seed } }
+pub fn Dict.len(t: Dict) -> u64 { t.ents.len() }
+pub fn Dict.clear(mut t: Dict) {
+    t.pool.clear()
+    t.ents.clear()
+    t.slots.clear()
+}
+
+@overflow(wrap)
+pub fn hash(d: [u8], seed: u64) -> u64 {
+    let h: u64 = seed ^ 0x9E3779B97F4A7C15
+    for b in d {
+        h = (h ^ b.to_u64()) * 0x100000001B3
+        h = h ^ (h >> 29)
+    }
+    h = h * 0xBF58476D1CE4E5B9
+    h ^ (h >> 32)
+}
+
+pub fn Dict.key(t: Dict, i: u64) -> [u8] { t.pool.view_range(t.ents[i].ks, t.ents[i].ke) }
+pub fn Dict.has(t: Dict, i: u64) -> bool { t.ents[i].vs != NONE }
+/// The value of entry `i`, empty for None.
+pub fn Dict.val(t: Dict, i: u64) -> [u8] {
+    let e = t.ents[i]
+    if e.vs == NONE { t.pool.view_range(0, 0) } else { t.pool.view_range(e.vs, e.ve) }
+}
+
+/// The number of an entry, or NONE.
+pub fn Dict.at(t: Dict, k: [u8]) -> u64 {
+    if t.slots.len() == 0 {
+        for i in 0..t.ents.len() { if same(t.key(i), k) { return i } }
+        return NONE
+    }
+    let mask = t.slots.len() - 1
+    let i = hash(k, t.seed) & mask
+    while t.slots[i] != 0 {
+        let j = (t.slots[i] - 1).to_u64()
+        if same(t.key(j), k) { return j }
+        i = (i + 1) & mask
+    }
+    NONE
+}
+
+fn place(mut s: Vec<u32>, h: u64, j: u64) {
+    let mask = s.len() - 1
+    let i = h & mask
+    while s[i] != 0 { i = (i + 1) & mask }
+    s[i] = (j + 1).to_u32()
+}
+
+/// Makes the text of the pool from `ks` on a key, with the value None if it is new. The entry's number.
+pub fn Dict.enter(mut t: Dict, ks: u64) -> u64 {
+    let ke = t.pool.len()
+    let i = t.at(t.pool.view_range(ks, ke))
+    if i != NONE {
+        t.pool.truncate(ks)
+        return i
+    }
+    let n = t.ents.len()
+    t.ents.push(Ent { ks, ke, vs: NONE, ve: NONE })
+    if n >= FEW {
+        if (n + 1) * 2 > t.slots.len() {
+            t.slots = Vec.filled<u32>(if t.slots.len() == 0 { 64 } else { t.slots.len() * 2 }, 0)
+            for j in 0..n {
+                let h = hash(t.key(j), t.seed)
+                place(mut t.slots, h, j)
+            }
+        }
+        let h = hash(t.key(n), t.seed)
+        place(mut t.slots, h, n)
+    }
+    n
+}
+pub fn Dict.entry(mut t: Dict, k: [u8]) -> u64 {
+    let ks = t.pool.len()
+    t.pool.push_bytes(k)
+    t.enter(ks)
+}
+pub fn Dict.set(mut t: Dict, i: u64, v: [u8]) {
+    let vs = t.pool.len()
+    t.pool.push_bytes(v)
+    t.ents[i].vs = vs
+    t.ents[i].ve = t.pool.len()
+}
+pub fn Dict.set_none(mut t: Dict, i: u64) {
+    t.ents[i].vs = NONE
+    t.ents[i].ve = NONE
+}
+pub fn Dict.put(mut t: Dict, k: [u8], v: [u8]) {
+    let i = t.entry(k)
+    t.set(i, v)
+}
+/// dict.update()
+pub fn Dict.update(mut t: Dict, o: Dict) {
+    for i in 0..o.len() {
+        let k = t.entry(o.key(i))
+        if o.has(i) { t.set(k, o.val(i)) } else { t.set_none(k) }
+    }
+}
+
+// ---- streams of strings to and from Python ----
+
+/// Appends one string: its length in 4 bytes, then the text.
+pub fn put_item(mut o: std.bytes.Bytes, d: [u8]) {
+    o.push_u32_le(d.len().to_u32())
+    o.push_bytes(d)
+}
+pub fn put_none(mut o: std.bytes.Bytes) { o.push_u32_le(0xFFFF_FFFF) }
+pub fn put_opt(mut o: std.bytes.Bytes, t: Dict, i: u64) { if t.has(i) { put_item(mut o, t.val(i)) } else { put_none(mut o) } }
+pub fn put_int(mut o: std.bytes.Bytes, v: i64) {
+    let at = o.len()
+    o.push_u32_le(0)
+    o.push_i64(v)
+    let n = (o.len() - at - 4).to_u32()
+    o.put_u32_le(at, n)
+}
+/// The entries as key, value, key, value, after their number.
+pub fn put_dict(mut o: std.bytes.Bytes, t: Dict) {
+    put_int(mut o, t.len().to_i64())
+    for i in 0..t.len() {
+        put_item(mut o, t.key(i))
+        put_opt(mut o, t, i)
+    }
+}
+
+/// The next string of a stream: its place, with a == NONE for None and for the end.
+pub fn next_item(d: [u8], mut p: u64) -> Sp {
+    if p + 4 > d.len() { return Sp { a: NONE, b: NONE } }
+    let n = std.bytes.load_u32_le(d, p)
+    p += 4
+    if n == 0xFFFF_FFFF { return Sp { a: NONE, b: NONE } }
+    let a = p
+    p = std.num.min(p + n.to_u64(), d.len())
+    Sp { a, b: p }
+}
+pub fn next_text(d: [u8], mut p: u64) -> [u8] from { d } {
+    let s = next_item(d, mut p)
+    if s.a == NONE { d[0..0] } else { d[s.a..s.b] }
+}
+pub fn next_int(d: [u8], mut p: u64) -> i64 {
+    let s = next_item(d, mut p)
+    if s.a == NONE { return 0 }
+    parse_int(d[s.a..s.b], 0).small()
+}
+pub fn next_dict(d: [u8], mut p: u64, mut t: Dict) {
+    let n = next_int(d, mut p)
+    let k: i64 = 0
+    while k < n && p < d.len() {
+        let i = t.entry(next_text(d, mut p))
+        let v = next_item(d, mut p)
+        if v.a == NONE { t.set_none(i) } else { t.set(i, d[v.a..v.b]) }
+        k += 1
+    }
+}

@@ -1,0 +1,289 @@
+/// urllib.parse.urljoin(). Missing parts and empty parts are different, as in current Python.
+namespace h2t
+
+struct Url {
+    /// The text without the characters that are dropped, from which the other fields are cut.
+    text: std.bytes.Bytes
+    scheme: Vec<u8>
+    has_scheme: bool
+    has_net: bool
+    net: Sp
+    path: Sp
+    has_query: bool
+    query: Sp
+    has_frag: bool
+    frag: Sp
+}
+
+/// Whether relative URLs make sense for the scheme (uses_relative, all of which are also in uses_netloc).
+fn relative(s: [u8]) -> bool {
+    if s.len() == 0 { return true }
+    for k in ["http", "https", "ftp", "gopher", "nntp", "imap", "wais", "file", "shttp", "mms", "prospero", "rtsp", "rtsps", "rtspu", "sftp", "svn", "svn+ssh", "ws", "wss"] {
+        if same(s, k) { return true }
+    }
+    false
+}
+
+fn ipv4_ok(d: [u8]) -> bool {
+    let parts: u64 = 0
+    let p: u64 = 0
+    while true {
+        let s = p
+        while p < d.len() && d[p] != '.' {
+            if !ascii_digit(d[p]) { return false }
+            p += 1
+        }
+        let n = p - s
+        if n == 0 || n > 3 || (n > 1 && d[s] == '0') { return false }
+        let v: u64 = 0
+        for i in s..p { v = v * 10 + (d[i] - '0').to_u64() }
+        if v > 255 { return false }
+        parts += 1
+        if p == d.len() { break }
+        p += 1
+    }
+    parts == 4
+}
+
+fn ipv6_ok(whole: [u8]) -> bool {
+    let d = whole
+    let pc = find_byte(d, 0, '%')
+    if pc != NONE {
+        if pc + 1 == d.len() || find_byte(d, pc + 1, '%') != NONE { return false }
+        d = d[..pc]
+    }
+    if d.len() == 0 || chars(d) > 45 { return false }
+    let parts: Vec<Sp> = []
+    let s: u64 = 0
+    for i in 0..d.len() {
+        if d[i] == ':' && parts.len() < 9 {
+            parts.push(Sp { a: s, b: i })
+            s = i + 1
+        }
+    }
+    parts.push(Sp { a: s, b: d.len() })
+    if parts.len() < 3 { return false }
+    // An IPv4 tail counts as two good parts.
+    let tail: u64 = 0
+    let last = parts[parts.len() - 1]
+    if find_byte(d[last.a..last.b], 0, '.') != NONE {
+        if !ipv4_ok(d[last.a..last.b]) { return false }
+        parts.truncate(parts.len() - 1)
+        tail = 2
+    }
+    let n = parts.len() + tail
+    if n > 9 { return false }
+    let skip: u64 = 0
+    for i in 1..n - 1 {
+        if i < parts.len() && parts[i].len() == 0 {
+            if skip != 0 { return false }
+            skip = i
+        }
+    }
+    let last_empty = tail == 0 && parts[n - 1].len() == 0
+    let first_empty = parts[0].len() == 0
+    if skip != 0 {
+        let hi = skip
+        let lo = n - skip - 1
+        if first_empty {
+            hi -= 1
+            if hi != 0 { return false }
+        }
+        if last_empty {
+            lo -= 1
+            if lo != 0 { return false }
+        }
+        if hi + lo > 7 { return false }
+    } else if n != 8 || first_empty || last_empty { return false }
+    for q in parts {
+        if q.len() > 4 { return false }
+        for i in q.a..q.b { if hex(d[i]) == 16 { return false } }
+    }
+    true
+}
+
+/// What is between or around the brackets of a host is acceptable.
+fn brackets_ok(net: [u8]) -> bool {
+    let h = net
+    if std.bytes.rfind_byte(h, '@') is .Some(p) { h = h[p + 1..] }
+    let name = h
+    let o = find_byte(h, 0, '[')
+    if o != NONE {
+        if o != 0 { return false }
+        name = h[1..]
+        let c = find_byte(name, 0, ']')
+        if c != NONE {
+            if c + 1 < name.len() && name[c + 1] != ':' { return false }
+            name = name[..c]
+        }
+    } else {
+        let c = find_byte(h, 0, ':')
+        if c != NONE { name = h[..c] }
+    }
+    if name.len() > 0 && (name[0] == 'v' || name[0] == 'V') {
+        let p: u64 = 1
+        while p < name.len() && hex(name[p]) < 16 { p += 1 }
+        return p > 1 && p + 1 < name.len() && name[p] == '.'
+    }
+    ipv6_ok(name)
+}
+
+fn split(d: [u8]) -> Url fails { Stop } {
+    let u = Url { text: std.bytes.Bytes.with_capacity(d.len()), scheme: [], has_scheme: false, has_net: false, net: Sp { a: 0, b: 0 }, path: Sp { a: 0, b: 0 }, has_query: false, query: Sp { a: 0, b: 0 }, has_frag: false, frag: Sp { a: 0, b: 0 } }
+    let i: u64 = 0
+    while i < d.len() && d[i] <= 32 { i += 1 }
+    for b in d[i..] { if b != '\t' && b != '\r' && b != '\n' { u.text.push_byte(b) } }
+    let t: [u8] = u.text.view_of()
+    let end = t.len()
+    let p: u64 = 0
+    let c = find_byte(t, 0, ':')
+    let scheme: Vec<u8> = []
+    let has_scheme = false
+    if c != NONE && c > 0 && ascii_alpha(t[0]) {
+        let ok = true
+        for b in t[..c] { if !(ascii_alnum(b) || b == '+' || b == '-' || b == '.') { ok = false } }
+        if ok {
+            for b in t[..c] { scheme.push(ascii_lower(b)) }
+            has_scheme = true
+            p = c + 1
+        }
+    }
+    let net = Sp { a: 0, b: 0 }
+    let has_net = false
+    if starts_at(t, p, "//") {
+        has_net = true
+        let e = p + 2
+        while e < end && t[e] != '/' && t[e] != '?' && t[e] != '#' { e += 1 }
+        net = Sp { a: p + 2, b: e }
+        p = e
+        let w = t[net.a..net.b]
+        let o = find_byte(w, 0, '[') != NONE
+        let q = find_byte(w, 0, ']') != NONE
+        if o != q || (o && !brackets_ok(w)) { fail Stop { code: E_URL } }
+        let k: u64 = 0
+        while k < w.len() {
+            let ch = decode(w, k)
+            if ch.c >= 128 { for b in NETBAD { if b == ch.c { fail Stop { code: E_URL } } } }
+            k += ch.n
+        }
+    }
+    let f = find_byte(t, p, '#')
+    let has_frag = f != NONE
+    let frag = if has_frag { Sp { a: f + 1, b: end } } else { Sp { a: 0, b: 0 } }
+    let stop = if has_frag { f } else { end }
+    let q = find_byte(t[..stop], p, '?')
+    let has_query = q != NONE
+    let query = if has_query { Sp { a: q + 1, b: stop } } else { Sp { a: 0, b: 0 } }
+    let path = Sp { a: p, b: if has_query { q } else { stop } }
+    u.scheme = move scheme
+    u.has_scheme = has_scheme
+    u.net = net
+    u.has_net = has_net
+    u.has_frag = has_frag
+    u.frag = frag
+    u.has_query = has_query
+    u.query = query
+    u.path = path
+    u
+}
+
+fn unsplit(mut o: std.bytes.Bytes, scheme: [u8], has_net: bool, net: [u8], path: [u8], has_query: bool, query: [u8], has_frag: bool, frag: [u8]) {
+    if scheme.len() != 0 {
+        o.push_bytes(scheme)
+        o.push_byte(':')
+    }
+    if has_net {
+        o.push_str("//")
+        o.push_bytes(net)
+        if path.len() != 0 && path[0] != '/' { o.push_byte('/') }
+    } else if starts_at(path, 0, "//") { o.push_str("//") }
+    o.push_bytes(path)
+    if has_query {
+        o.push_byte('?')
+        o.push_bytes(query)
+    }
+    if has_frag {
+        o.push_byte('#')
+        o.push_bytes(frag)
+    }
+}
+
+/// Appends urljoin(base, url).
+pub fn urljoin(mut o: std.bytes.Bytes, base: [u8], url: [u8]) fails { Stop } {
+    if base.len() == 0 {
+        o.push_bytes(url)
+        return
+    }
+    if url.len() == 0 {
+        o.push_bytes(base)
+        return
+    }
+    let b = split(base)?
+    let u = split(url)?
+    let bt = b.text.view_of()
+    let ut = u.text.view_of()
+    let scheme: [u8] = if u.has_scheme { u.scheme } else { b.scheme }
+    if !same(scheme, b.scheme) || !relative(scheme) {
+        o.push_bytes(url)
+        return
+    }
+    let path = ut[u.path.a..u.path.b]
+    let query = ut[u.query.a..u.query.b]
+    let frag = ut[u.frag.a..u.frag.b]
+    if u.has_net && u.net.len() != 0 {
+        unsplit(mut o, scheme, true, ut[u.net.a..u.net.b], path, u.has_query, query, u.has_frag, frag)
+        return
+    }
+    let net = bt[b.net.a..b.net.b]
+    let bpath = bt[b.path.a..b.path.b]
+    if path.len() == 0 {
+        let hq = u.has_query || b.has_query
+        let q2 = if u.has_query { query } else { bt[b.query.a..b.query.b] }
+        let hf = u.has_frag || (!u.has_query && b.has_frag)
+        let f2 = if u.has_frag || u.has_query { frag } else { bt[b.frag.a..b.frag.b] }
+        unsplit(mut o, scheme, b.has_net, net, bpath, hq, q2, hf, f2)
+        return
+    }
+    // The segments of both paths: which text they are cut from, and where.
+    let from: Vec<bool> = []
+    let segs: Vec<Sp> = []
+    if path[0] != '/' {
+        pieces(mut segs, bpath)
+        if segs[segs.len() - 1].len() != 0 { segs.truncate(segs.len() - 1) }
+        for _ in 0..segs.len() { from.push(true) }
+    }
+    pieces(mut segs, path)
+    while from.len() < segs.len() { from.push(false) }
+    let n = segs.len()
+    let kept: Vec<u64> = []
+    for i in 0..n {
+        let s = segs[i]
+        let w = if from[i] { bpath[s.a..s.b] } else { path[s.a..s.b] }
+        if path[0] != '/' && i > 0 && i + 1 < n && w.len() == 0 { continue }
+        if same(w, "..") {
+            if kept.len() != 0 { kept.truncate(kept.len() - 1) }
+        } else if !same(w, ".") { kept.push(i) }
+    }
+    let l = segs[n - 1]
+    let lw = if from[n - 1] { bpath[l.a..l.b] } else { path[l.a..l.b] }
+    let slash = same(lw, "..") || same(lw, ".")
+    let r = std.bytes.Bytes.new()
+    for k in 0..kept.len() {
+        if k != 0 { r.push_byte('/') }
+        let s = segs[kept[k]]
+        r.push_bytes(if from[kept[k]] { bpath[s.a..s.b] } else { path[s.a..s.b] })
+    }
+    if slash && kept.len() != 0 { r.push_byte('/') }
+    if r.len() == 0 { r.push_byte('/') }
+    unsplit(mut o, scheme, b.has_net, net, r.view_of(), u.has_query, query, u.has_frag, frag)
+}
+fn pieces(mut v: Vec<Sp>, d: [u8]) {
+    let s: u64 = 0
+    for i in 0..d.len() {
+        if d[i] == '/' {
+            v.push(Sp { a: s, b: i })
+            s = i + 1
+        }
+    }
+    v.push(Sp { a: s, b: d.len() })
+}

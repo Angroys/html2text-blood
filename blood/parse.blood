@@ -1,0 +1,557 @@
+/// html.parser.HTMLParser of Python 3.15: cuts HTML into tags, text and references.
+namespace h2t
+
+// The parse_ functions take the whole unparsed text `d`, which the engine does not own at the time, and say
+// where the construct at `i` ends, or NONE if the text stops before it is complete.
+
+/// Brings lineno and offset up to `to`.
+fn count_to(mut e: Eng, d: [u8], to: u64) {
+    if to <= e.counted { return }
+    let w = d[e.counted..to]
+    if std.bytes.rfind_byte(w, '\n') is .Some(l) {
+        e.lineno += std.bytes.count_byte(w, '\n').to_i64()
+        e.offset = chars(w[l + 1..]).to_i64()
+    } else { e.offset += chars(w).to_i64() }
+    e.counted = to
+}
+/// updatepos()
+pub fn move_pos(mut e: Eng, d: [u8], from: u64, to: u64) {
+    e.counted = from
+    count_to(mut e, d, to)
+    e.counted = 0
+}
+
+fn attr_ws(d: [u8], p: u64) -> u64 {
+    let i = p
+    while i < d.len() && tag_ws(d[i]) { i += 1 }
+    i
+}
+
+/// Reads a tag from the first letter of its name: the end of the match and whether it closes with "/>".
+/// `v` gets the attributes; a missing value has vs == NONE.
+fn scan_tag(d: [u8], from: u64, mut v: Vec<Ent>, mut name_end: u64, mut slash: bool) -> u64 {
+    let n = d.len()
+    let p = from
+    while p < n && !tag_ws(d[p]) && d[p] != '/' && d[p] != '>' { p += 1 }
+    name_end = p
+    slash = false
+    while true {
+        let s = p
+        while p < n && (tag_ws(d[p]) || d[p] == '/') { p += 1 }
+        slash = p > s && d[p - 1] == '/'
+        if p >= n || d[p] == '>' { break }
+        // An attribute needs a space, a slash or a quote before it.
+        let b = d[p - 1]
+        if !(tag_ws(b) || b == '/' || b == '"' || b == '\'') { break }
+        let ks = p
+        p += 1
+        while p < n && !tag_ws(d[p]) && d[p] != '/' && d[p] != '=' && d[p] != '>' { p += 1 }
+        let ke = p
+        let vs = NONE
+        let ve = NONE
+        let q = attr_ws(d, p)
+        if q < n && d[q] == '=' {
+            let r = attr_ws(d, q + 1)
+            if r < n && (d[r] == '"' || d[r] == '\'') {
+                let c = find_byte(d, r + 1, d[r])
+                if c != NONE {
+                    vs = r + 1
+                    ve = c
+                    p = c + 1
+                } else if r > q + 1 {
+                    // The quote never ends: an empty value, one space earlier.
+                    vs = r - 1
+                    ve = r - 1
+                    p = r - 1
+                }
+            } else {
+                vs = r
+                p = r
+                while p < n && d[p] != '>' && !tag_ws(d[p]) { p += 1 }
+                ve = p
+            }
+        }
+        v.push(Ent { ks, ke, vs, ve })
+    }
+    if p < n && d[p] == '>' { p + 1 } else { p }
+}
+
+/// Puts the attributes in `at`, as dict(attrs) does.
+fn read_attrs(mut e: Eng, d: [u8], v: Vec<Ent>, mut at: Dict) fails { Stop } {
+    at.clear()
+    for s in v {
+        let ks = at.pool.len()
+        push_lower(mut at.pool, d[s.ks..s.ke])
+        let i = at.enter(ks)
+        if s.vs == NONE {
+            at.set_none(i)
+            continue
+        }
+        let vs = at.pool.len()
+        unescape_attr(mut at.pool, d[s.vs..s.ve], e.c.digits, mut e.pay)?
+        at.ents[i].vs = vs
+        at.ents[i].ve = at.pool.len()
+    }
+}
+/// The attributes as Python sees them, repeated ones included.
+fn stream_attrs(mut e: Eng, d: [u8], v: Vec<Ent>, mut s: std.bytes.Bytes) fails { Stop } {
+    put_int(mut s, v.len().to_i64())
+    let t = std.bytes.Bytes.new()
+    for x in v {
+        t.clear()
+        push_lower(mut t, d[x.ks..x.ke])
+        put_item(mut s, t)
+        if x.vs == NONE {
+            put_none(mut s)
+            continue
+        }
+        t.clear()
+        unescape_attr(mut t, d[x.vs..x.ve], e.c.digits, mut e.pay)?
+        put_item(mut s, t)
+    }
+}
+
+fn holds(v: Vec<Vec<u8>>, w: [u8]) -> bool {
+    for x in v { if same(x, w) { return true } }
+    false
+}
+fn uses_attrs(e: Eng, t: [u8]) -> bool {
+    e.c.google_doc || e.hooks != 0 || same(t, "a") || same(t, "img") || same(t, "abbr") || same(t, "ol") || same(t, "ul")
+}
+
+pub fn starttag(mut e: Eng, name: [u8], mut at: Dict) needs { Py } fails { Stop } { tag(mut e, name, mut at, true)? }
+pub fn endtag(mut e: Eng, name: [u8]) needs { Py } fails { Stop } {
+    if hooked(e, H_END) {
+        let _ = ask(mut e, H_END, 0, 0, name)?
+        return
+    }
+    do_endtag(mut e, name)?
+}
+pub fn do_endtag(mut e: Eng, name: [u8]) needs { Py } fails { Stop } {
+    let none = Dict.new(e.seed)
+    tag(mut e, name, mut none, false)?
+}
+
+pub fn set_cdata(mut e: Eng, name: [u8], escapable: bool) {
+    e.has_cdata = true
+    e.cdata.clear()
+    push_lower(mut e.cdata, name)
+    e.escapable = escapable
+    e.cdata_amp = escapable && !e.c.convert_charrefs
+}
+pub fn clear_cdata(mut e: Eng) {
+    e.has_cdata = false
+    e.escapable = true
+}
+
+pub fn parse_starttag(mut e: Eng, d: [u8], i: u64) -> u64 needs { Py } fails { Stop } {
+    e.has_start = false
+    let v = std.mem.take(mut e.spans)
+    v.clear()
+    let r = try start_of(mut e, d, i, mut v)
+    e.spans = move v
+    r?
+}
+fn start_of(mut e: Eng, d: [u8], i: u64, mut v: Vec<Ent>) -> u64 needs { Py } fails { Stop } {
+    let name_end: u64 = 0
+    let slash = false
+    let end = scan_tag(d, i + 1, mut v, mut name_end, mut slash)
+    if d[end - 1] != '>' || end - 1 < name_end { return NONE }
+    e.has_start = true
+    e.start_at = Sp { a: i, b: end }
+    if e.hooks != 0 { keep_start(mut e, d) }
+    let name = std.mem.take(mut e.b3)
+    name.clear()
+    push_lower(mut name, d[i + 1..name_end])
+    e.lasttag.clear()
+    e.lasttag.push_bytes(name)
+    let r = try start_call(mut e, d, name, v, slash, end - i > 4300)
+    if r is .Ok(_) && !slash {
+        if holds(e.c.cdata, name) || (e.c.scripting && same(name, "noscript")) || same(name, "plaintext") { set_cdata(mut e, name, false) }
+        else if holds(e.c.rcdata, name) { set_cdata(mut e, name, true) }
+    }
+    e.b3 = move name
+    r?
+    end
+}
+fn start_call(mut e: Eng, d: [u8], name: [u8], v: Vec<Ent>, slash: bool, long: bool) needs { Py } fails { Stop } {
+    let h = if slash && hooked(e, H_STARTEND) { H_STARTEND } else { H_START }
+    if hooked(e, h) {
+        let s = std.bytes.Bytes.new()
+        put_item(mut s, name)
+        stream_attrs(mut e, d, v, mut s)?
+        let _ = ask(mut e, h, 0, 0, s)?
+        if h == H_STARTEND { return }
+    } else {
+        let at = std.mem.replace(mut e.at, Dict.new(e.seed))
+        let r = try start_plain(mut e, d, name, v, mut at, long)
+        e.at = move at
+        r?
+    }
+    if slash { endtag(mut e, name)? }
+}
+fn start_plain(mut e: Eng, d: [u8], name: [u8], v: Vec<Ent>, mut at: Dict, long: bool) needs { Py } fails { Stop } {
+    if long || uses_attrs(e, name) { read_attrs(mut e, d, v, mut at)? } else { at.clear() }
+    starttag(mut e, name, mut at)?
+}
+
+pub fn parse_endtag(mut e: Eng, d: [u8], i: u64) -> u64 needs { Py } fails { Stop } {
+    if find_byte(d, i + 2, '>') == NONE { return NONE }
+    if !ascii_alpha(d[i + 2]) { return if d[i + 2] == '>' { i + 3 } else { bogus(mut e, d, i)? } }
+    let v = std.mem.take(mut e.spans)
+    v.clear()
+    let name_end: u64 = 0
+    let slash = false
+    let end = scan_tag(d, i + 2, mut v, mut name_end, mut slash)
+    e.spans = move v
+    if d[end - 1] != '>' || end - 1 < name_end { return NONE }
+    let name = std.mem.take(mut e.b3)
+    name.clear()
+    push_lower(mut name, d[i + 2..name_end])
+    let r = try endtag(mut e, name)
+    e.b3 = move name
+    r?
+    clear_cdata(mut e)
+    end
+}
+
+/// One of the methods that do nothing unless Python overrides them.
+fn note(mut e: Eng, h: u64, d: [u8]) needs { Py } fails { Stop } { if hooked(e, h) { let _ = ask(mut e, h, 0, 0, d)? } }
+
+pub fn bogus(mut e: Eng, d: [u8], i: u64) -> u64 needs { Py } fails { Stop } {
+    let g = find_byte(d, i + 2, '>')
+    if g == NONE { return NONE }
+    note(mut e, H_COMMENT, d[i + 2..g])?
+    g + 1
+}
+/// The report is optional: _markupbase calls it without.
+pub fn parse_comment(mut e: Eng, d: [u8], i: u64, report: bool) -> u64 needs { Py } fails { Stop } {
+    let s = i + 4
+    let a = s
+    let b = s
+    if starts_at(d, s, ">") { b = s + 1 } else if starts_at(d, s, "->") { b = s + 2 } else {
+        let p = s
+        while true {
+            p = find(d, p, "--")
+            if p == NONE { return NONE }
+            if starts_at(d, p + 2, ">") {
+                b = p + 3
+                break
+            }
+            if starts_at(d, p + 2, "!>") {
+                b = p + 4
+                break
+            }
+            p += 1
+        }
+        a = p
+    }
+    if report { note(mut e, H_COMMENT, d[s..a])? }
+    b
+}
+pub fn parse_pi(mut e: Eng, d: [u8], i: u64) -> u64 needs { Py } fails { Stop } {
+    let g = find_byte(d, i + 2, '>')
+    if g == NONE { return NONE }
+    note(mut e, H_PI, d[i + 2..g])?
+    g + 1
+}
+pub fn parse_declaration(mut e: Eng, d: [u8], i: u64) -> u64 needs { Py } fails { Stop } {
+    if starts_at(d, i, "<!--") { return parse_comment(mut e, d, i, true)? }
+    if e.support_cdata && starts_at(d, i, "<![CDATA[") {
+        let j = find(d, i + 9, "]]>")
+        if j == NONE { return NONE }
+        note(mut e, H_UNKNOWN, d[i + 3..j])?
+        return j + 3
+    }
+    if starts_nocase(d, i, "<!doctype") {
+        let g = find_byte(d, i + 9, '>')
+        if g == NONE { return NONE }
+        note(mut e, H_DECL, d[i + 2..g])?
+        return g + 1
+    }
+    bogus(mut e, d, i)?
+}
+
+/// The end of the text that starts at `i`, or NONE to wait for more.
+fn text_end(e: Eng, d: [u8], i: u64) -> u64 {
+    let n = d.len()
+    if !e.has_cdata {
+        if e.c.convert_charrefs {
+            let j = find_byte(d, i, '<')
+            if j != NONE { return j }
+            // A reference near the end may go on in the next piece.
+            let p = n
+            for _ in 0u64..34 { if p > i { p -= before(d, p).n } }
+            p = std.num.max(p, i)
+            if std.bytes.rfind_byte(d[p..], '&') is .Some(a) {
+                for b in d[p + a..] { if tag_ws(b) || b == ';' { return n } }
+                return NONE
+            }
+            return n
+        }
+        let j = i
+        while j < n && d[j] != '<' && d[j] != '&' { j += 1 }
+        return j
+    }
+    if same(e.cdata, "plaintext") { return n }
+    let j = i
+    while j < n {
+        if d[j] == '&' && e.cdata_amp { return j }
+        if d[j] == '<' && starts_at(d, j, "</") && starts_nocase(d, j + 2, e.cdata) {
+            let q = j + 2 + e.cdata.len()
+            if q < n && (tag_ws(d[q]) || d[q] == '/' || d[q] == '>') { return j }
+        }
+        j += 1
+    }
+    NONE
+}
+
+fn text(mut e: Eng, d: [u8]) needs { Py } fails { Stop } {
+    if e.c.convert_charrefs && e.escapable {
+        let t = std.bytes.Bytes.with_capacity(d.len())
+        unescape(mut t, d, e.c.digits, mut e.pay)?
+        data(mut e, t, false)?
+        return
+    }
+    data(mut e, d, false)?
+}
+
+/// goahead(): handles what it can of `d` and says how much that was. `last` means nothing follows.
+pub fn goahead(mut e: Eng, d: [u8], last: bool) -> u64 needs { Py } fails { Stop } {
+    e.busy = true
+    e.counted = 0
+    let i: u64 = 0
+    let r = try go(mut e, d, last, mut i)
+    e.busy = false
+    count_to(mut e, d, i)
+    e.counted = 0
+    keep_start(mut e, d)
+    r?
+    i
+}
+/// Copies the text of the last start tag, for get_starttag_text().
+fn keep_start(mut e: Eng, d: [u8]) {
+    if !e.has_start || e.start_at.b == 0 { return }
+    e.start_text.clear()
+    e.start_text.push_bytes(d[e.start_at.a..e.start_at.b])
+    e.start_at = Sp { a: 0, b: 0 }
+}
+fn go(mut e: Eng, d: [u8], last: bool, mut i: u64) needs { Py } fails { Stop } {
+    let n = d.len()
+    while i < n {
+        if e.hooks != 0 { count_to(mut e, d, i) }
+        let j = text_end(e, d, i)
+        if j == NONE { break }
+        if i < j { text(mut e, d[i..j])? }
+        i = j
+        if e.hooks != 0 { count_to(mut e, d, i) }
+        if i == n { break }
+        if d[i] == '<' {
+            let b: u8 = if i + 1 < n { d[i + 1] } else { 0 }
+            let k: u64 = NONE
+            if ascii_alpha(b) { k = parse_starttag(mut e, d, i)? }
+            else if i + 1 < n && b == '/' { k = parse_endtag(mut e, d, i)? }
+            else if starts_at(d, i, "<!--") { k = parse_comment(mut e, d, i, true)? }
+            else if i + 1 < n && b == '?' { k = parse_pi(mut e, d, i)? }
+            else if i + 1 < n && b == '!' { k = parse_declaration(mut e, d, i)? }
+            else if i + 1 < n || last {
+                data(mut e, "<", false)?
+                k = i + 1
+            } else { break }
+            if k == NONE {
+                if !last { break }
+                unfinished(mut e, d, i, b)?
+                k = n
+            }
+            i = k
+            continue
+        }
+        // "&"
+        if starts_at(d, i, "&#") {
+            let p = i + 2
+            let q = p
+            if p < n && (d[p] == 'x' || d[p] == 'X') {
+                q += 1
+                while q < n && hex(d[q]) < 16 { q += 1 }
+                if q == p + 1 { q = p }
+            } else { while q < n && ascii_digit(d[q]) { q += 1 } }
+            if q > p && q < n && hex(d[q]) == 16 {
+                charref(mut e, d[p..q])?
+                i = if d[q] == ';' { q + 1 } else { q }
+                continue
+            }
+            if q > p {
+                if last {
+                    charref(mut e, d[p..])?
+                    i = n
+                }
+                break
+            }
+            if chars_left(d, i, 4) {
+                data(mut e, "&#", false)?
+                i = p
+                continue
+            }
+            break
+        }
+        let p = i + 1
+        if p < n && ascii_alpha(d[p]) {
+            let q = p
+            while q < n && (ascii_alnum(d[q]) || d[q] == '-' || d[q] == '.') { q += 1 }
+            if q == n {
+                // The name must end with something that is no letter or digit.
+                q -= 1
+                while q > p && ascii_alnum(d[q]) { q -= 1 }
+                if q == p { q = n }
+            }
+            if q < n {
+                entityref(mut e, d[p..q])?
+                i = if d[q] == ';' { q + 1 } else { q }
+                continue
+            }
+            if last {
+                entityref(mut e, d[p..])?
+                i = n
+            }
+            break
+        }
+        if p < n {
+            data(mut e, "&", false)?
+            i = p
+            continue
+        }
+        break
+    }
+    if last && i < n {
+        text(mut e, d[i..])?
+        i = n
+    }
+}
+/// Whether at least `k` characters start at `i`.
+fn chars_left(d: [u8], i: u64, k: u64) -> bool {
+    let c: u64 = 0
+    let p = i
+    while p < d.len() && c < k {
+        p += decode(d, p).n
+        c += 1
+    }
+    c == k
+}
+/// A construct that the end of the text cuts off.
+fn unfinished(mut e: Eng, d: [u8], i: u64, b: u8) needs { Py } fails { Stop } {
+    let n = d.len()
+    if ascii_alpha(b) { return }
+    if b == '/' {
+        if i + 2 == n { return data(mut e, "</", false)? }
+        if !ascii_alpha(d[i + 2]) { note(mut e, H_COMMENT, d[i + 2..])? }
+        return
+    }
+    if starts_at(d, i, "<!--") {
+        let j = n
+        for s in ["--!", "--", "-"] {
+            if n - (i + 4) >= s.len() && std.bytes.ends_with(d, s) {
+                j -= s.len()
+                break
+            }
+        }
+        return note(mut e, H_COMMENT, d[i + 4..j])?
+    }
+    if b == '?' { return note(mut e, H_PI, d[i + 2..])? }
+    if e.support_cdata && starts_at(d, i, "<![CDATA[") { return note(mut e, H_UNKNOWN, d[i + 3..])? }
+    if starts_nocase(d, i, "<!doctype") { return note(mut e, H_DECL, d[i + 2..])? }
+    note(mut e, H_COMMENT, d[i + 2..])?
+}
+
+/// feed()
+pub fn feed(mut e: Eng, src: [u8]) needs { Py } fails { Stop } {
+    if e.busy { fail Stop { code: E_NESTED } }
+    let fixed = std.bytes.Bytes.new()
+    let d = src
+    let odd: str = "</' + 'script>"
+    let p = find(src, 0, odd)
+    if p != NONE {
+        let s: u64 = 0
+        while p != NONE {
+            fixed.push_bytes(src[s..p])
+            fixed.push_str("</ignore>")
+            s = p + odd.len()
+            p = find(src, s, odd)
+        }
+        fixed.push_bytes(src[s..])
+        d = fixed.view_of()
+    }
+    if e.need > 1 || d.len() == 0 {
+        e.pend_len += chars(d)
+        if e.pend_len < e.need {
+            e.pend.push_bytes(d)
+            return
+        }
+    }
+    e.pend_len = 0
+    if e.raw.len() != 0 || e.pend.len() != 0 {
+        let pend = std.mem.take(mut e.pend)
+        e.raw.push_bytes(pend)
+        e.raw.push_bytes(d)
+        return parse_raw(mut e, false)?
+    }
+    let r = try goahead(mut e, d, false)
+    if r is .Ok(k) {
+        e.raw.push_bytes(d[k..])
+        e.need = if k > 0 || d.len() == 0 { 1 } else { chars(d) }
+    } else { e.raw.push_bytes(d) }
+    let _ = r?
+}
+/// goahead() on self.rawdata.
+pub fn parse_raw(mut e: Eng, last: bool) needs { Py } fails { Stop } {
+    if e.busy { fail Stop { code: E_NESTED } }
+    let raw = std.mem.take(mut e.raw)
+    let r = try goahead(mut e, raw, last)
+    if r is .Ok(k) {
+        if !last { e.need = if k > 0 { 1 } else { chars(raw) } }
+        raw.consume(k)
+    }
+    e.raw = move raw
+    let _ = r?
+}
+/// close()
+pub fn close(mut e: Eng) needs { Py } fails { Stop } {
+    if e.pend.len() != 0 {
+        let pend = std.mem.take(mut e.pend)
+        e.raw.push_bytes(pend)
+        e.pend_len = 0
+    }
+    if e.raw.len() != 0 || e.busy { parse_raw(mut e, true)? }
+}
+/// HTMLParser.reset()
+pub fn reset(mut e: Eng) {
+    e.raw.clear()
+    e.pend.clear()
+    e.pend_len = 0
+    e.need = 1
+    e.lasttag.clear()
+    e.lasttag.push_str("???")
+    clear_cdata(mut e)
+    e.support_cdata = true
+    e.lineno = 1
+    e.offset = 0
+}
+
+/// finish(), up to the text it returns, which replaces e.out.
+pub fn finish(mut e: Eng) needs { Py } fails { Stop } {
+    pbr(mut e)?
+    o(mut e, "", false, 2)?
+    e.ends.clear()
+    let mark: str = "&nbsp_place_holder;"
+    let p = find(e.out, 0, mark)
+    if p == NONE { return }
+    let t = std.bytes.Bytes.with_capacity(e.out.len())
+    let s: u64 = 0
+    while p != NONE {
+        t.push_bytes(e.out.view_range(s, p))
+        if e.c.unicode_snob { push_cp(mut t, 0xA0) } else { t.push_byte(' ') }
+        s = p + mark.len()
+        p = find(e.out, s, mark)
+    }
+    t.push_bytes(e.out.view_range(s, e.out.len()))
+    e.out = move t
+}

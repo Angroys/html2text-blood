@@ -1,0 +1,113 @@
+/// The functions of html2text.utils that Python can call by themselves.
+namespace h2t
+
+/// Runs function `op` on a stream. A new Python object, or 0 with a Python exception set: `fns` are the
+/// addresses of Fns. After a failure `code` tells which.
+@export("h2t_util")
+pub fn h2t_util(fns: Fns6, op: u64, x: i64, seed: u64, d: [u8], mut code: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } { answer(fns, op, x, seed, d, mut code) } }
+}
+fn answer(fns: Fns6, op: u64, x: i64, seed: u64, d: [u8], mut code: u64) -> u64 needs { Py } {
+    let o = std.bytes.Bytes.new()
+    let r = try util(mut o, op, x, seed, d)
+    match r {
+        .Ok(k) => match k {
+            2 => Py.text(fns.text, o, fns.errors),
+            3 => Py.bytes(fns.bytes, o),
+            _ => Py.int(fns.int, k - 16),
+        },
+        .Err(s) => {
+            code = s.code.to_u64()
+            Py.raise(fns.raise, fns.kind)
+            0
+        },
+    }
+}
+
+fn util(mut o: std.bytes.Bytes, op: u64, x: i64, seed: u64, d: [u8]) -> i64 fails { Stop } {
+    let p: u64 = 0
+    let t = Dict.new(seed)
+    match op {
+        0 => {
+            escape_md(mut o, d)
+            2
+        },
+        1 => {
+            if !escape_section(mut o, d, x != 0) { o.push_bytes(d) }
+            2
+        },
+        2 => {
+            property_dict(d, mut t)
+            put_dict(mut o, t)
+            3
+        },
+        3 => {
+            let s = Sheet.new(seed)
+            read_css(mut s, d)
+            put_sheet(mut o, s)
+            3
+        },
+        4 => {
+            next_dict(d, mut p, mut t)
+            let parent = Dict.new(seed)
+            next_dict(d, mut p, mut parent)
+            let sheet = Sheet.new(seed)
+            let n = next_int(d, mut p)
+            let k: i64 = 0
+            while k < n {
+                let name = next_text(d, mut p)
+                let s = Dict.new(seed)
+                next_dict(d, mut p, mut s)
+                sheet.put(name, move s)
+                k += 1
+            }
+            put_dict(mut o, element_style(t, sheet, parent)?)
+            3
+        },
+        5 => {
+            next_dict(d, mut p, mut t)
+            16 + list_style(t).to_i64()
+        },
+        6 => {
+            next_dict(d, mut p, mut t)
+            if fixed_width(t) { 17 } else { 16 }
+        },
+        7 => if skipwrap(d, x & 1 != 0, x & 2 != 0, x & 4 != 0) { 17 } else { 16 },
+        8 => {
+            let marker = next_text(d, mut p)
+            pad_tables(mut o, next_text(d, mut p), marker, x)?
+            2
+        },
+        9 => {
+            let lines: Vec<Sp> = []
+            while p < d.len() {
+                let s = next_item(d, mut p)
+                if s.a != NONE { lines.push(s) }
+            }
+            table(mut o, d, lines, x, true)?
+            3
+        },
+        12 => {
+            if d.len() == 0 { fail Stop { code: E_STRING } }
+            16 + hn(d).to_i64()
+        },
+        13 => {
+            next_dict(d, mut p, mut t)
+            numbering(t, x.to_u64())?.push_to(mut o)
+            3
+        },
+        14 => {
+            next_dict(d, mut p, mut t)
+            if t.at("height") != NONE { 17 } else { 16 }
+        },
+        _ => {
+            // google_text_emphasis(): the values that are there.
+            next_dict(d, mut p, mut t)
+            for k in ["text-decoration", "font-style", "font-weight"] {
+                let i = t.at(k)
+                if i != NONE { put_opt(mut o, t, i) }
+            }
+            3
+        },
+    }
+}

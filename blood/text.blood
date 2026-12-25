@@ -1,0 +1,523 @@
+/// Code points, character classes and the small string rules every other file uses. Text is UTF-8 that may
+/// also hold lone surrogates, as Python strings can.
+namespace h2t
+
+/// "No position".
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Stops the conversion; the engine holds the payload. See the E_ numbers.
+@derive(Copy)
+pub struct Stop { pub code: u8 }
+
+/// A Python callback raised.
+pub const E_PY: u8 = 1
+/// int(payload) raises.
+pub const E_INT: u8 = 2
+/// int(payload, 16) raises.
+pub const E_HEX: u8 = 3
+/// urljoin(payload) raises.
+pub const E_URL: u8 = 4
+pub const E_ASSERT: u8 = 5
+/// list index out of range
+pub const E_INDEX: u8 = 6
+/// The wrap width is not positive.
+pub const E_WIDTH: u8 = 7
+pub const E_ZERO: u8 = 8
+pub const E_MEMORY: u8 = 9
+/// An option that must be a string is not one.
+pub const E_TYPE: u8 = 10
+pub const E_KEY: u8 = 11
+/// feed() from inside a handler.
+pub const E_NESTED: u8 = 12
+/// string index out of range
+pub const E_STRING: u8 = 13
+/// str() of a number with too many digits.
+pub const E_DIGITS: u8 = 14
+/// The object was closed while one of its methods ran.
+pub const E_GONE: u8 = 15
+
+/// A piece of some text: [a, b).
+@derive(Copy)
+pub struct Sp { pub a: u64, pub b: u64 }
+
+@inline
+pub fn Sp.len(s: Sp) -> u64 { s.b - s.a }
+
+/// A code point and how many bytes it takes.
+@derive(Copy)
+pub struct Ch { pub c: u32, pub n: u64 }
+
+@inline
+pub fn decode(d: [u8], i: u64) -> Ch {
+    let b = d[i]
+    if b < 0x80 { Ch { c: b.to_u32(), n: 1 } } else { decode_wide(d, i) }
+}
+
+fn low6(b: u8) -> u32 { (b & 63).to_u32() }
+
+fn decode_wide(d: [u8], i: u64) -> Ch {
+    let b: u32 = d[i].to_u32()
+    let n = d.len()
+    if b >= 0xF0 && i + 3 < n {
+        return Ch { c: ((b & 7) << 18) | (low6(d[i + 1]) << 12) | (low6(d[i + 2]) << 6) | low6(d[i + 3]), n: 4 }
+    }
+    if b >= 0xE0 && i + 2 < n { return Ch { c: ((b & 15) << 12) | (low6(d[i + 1]) << 6) | low6(d[i + 2]), n: 3 } }
+    if b >= 0xC0 && i + 1 < n { return Ch { c: ((b & 31) << 6) | low6(d[i + 1]), n: 2 } }
+    Ch { c: b, n: 1 }
+}
+
+@inline
+pub fn cont(b: u8) -> bool { (b & 0xC0) == 0x80 }
+
+/// The code point that ends before `i`, which must not be 0.
+pub fn before(d: [u8], i: u64) -> Ch {
+    let p = i - 1
+    while p > 0 && cont(d[p]) { p -= 1 }
+    let c = decode(d, p)
+    Ch { c: c.c, n: i - p }
+}
+
+/// len(str)
+pub fn chars(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in d { if !cont(b) { n += 1 } }
+    n
+}
+
+/// Where character `k` starts, or the end.
+pub fn char_at(d: [u8], k: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..d.len() {
+        if !cont(d[i]) {
+            if n == k { return i }
+            n += 1
+        }
+    }
+    d.len()
+}
+
+pub fn push_cp(mut o: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        o.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        o.push_byte((0xC0 | (c >> 6)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        o.push_byte((0xE0 | (c >> 12)).to_u8())
+        o.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        o.push_byte((0xF0 | (c >> 18)).to_u8())
+        o.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        o.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// str.isspace(), which is also what \s matches.
+@inline
+pub fn is_space(c: u32) -> bool {
+    if c < 0x80 { (c >= 9 && c <= 13) || (c >= 28 && c <= 32) } else { wide_space(c) }
+}
+fn wide_space(c: u32) -> bool {
+    c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Whether `c` lies in one of the sorted [from, to) ranges.
+fn in_ranges(t: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = t.len() / 2
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if t[m * 2 + 1] <= c { lo = m + 1 } else { hi = m }
+    }
+    lo * 2 < t.len() && t[lo * 2] <= c
+}
+
+@inline
+pub fn ascii_alnum(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+@inline
+pub fn ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+@inline
+pub fn ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+/// string.punctuation
+@inline
+pub fn is_punct(c: u32) -> bool { (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) }
+/// [\t\n\r\f ]
+@inline
+pub fn tag_ws(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+
+/// \w
+pub fn is_word(c: u32) -> bool { if c < 0x80 { ascii_alnum(c.to_u8()) || c == '_' } else { in_ranges(ALNUM, c) } }
+/// [^\d\W]
+pub fn is_letter(c: u32) -> bool {
+    if c < 0x80 { ascii_alpha(c.to_u8()) || c == '_' } else { in_ranges(ALNUM, c) && decimal(c) == 10 }
+}
+/// The value of a decimal digit (\d), or 10.
+pub fn decimal(c: u32) -> u32 {
+    if c < 0x80 { return if c >= '0' && c <= '9' { c - '0' } else { 10 } }
+    let lo: u64 = 0
+    let hi = ZEROS.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if ZEROS[m] <= c { lo = m + 1 } else { hi = m }
+    }
+    if lo > 0 && c - ZEROS[lo - 1] < 10 { c - ZEROS[lo - 1] } else { 10 }
+}
+pub fn hex(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 }
+    else { 16 }
+}
+
+/// Past the whitespace that starts at `p`.
+pub fn skip_space(d: [u8], p: u64) -> u64 {
+    let a = p
+    while a < d.len() {
+        let c = decode(d, a)
+        if !is_space(c.c) { break }
+        a += c.n
+    }
+    a
+}
+/// Where the whitespace that ends at `end` starts, but not before `lo`.
+pub fn back_space(d: [u8], lo: u64, end: u64) -> u64 {
+    let b = end
+    while b > lo {
+        let c = before(d, b)
+        if !is_space(c.c) { break }
+        b -= c.n
+    }
+    b
+}
+pub fn strip(d: [u8], s: Sp) -> Sp {
+    let a = std.num.min(skip_space(d[..s.b], s.a), s.b)
+    Sp { a, b: back_space(d, a, s.b) }
+}
+
+pub fn same(a: [u8], b: [u8]) -> bool { std.bytes.eq(a, b) }
+
+pub fn starts_at(d: [u8], p: u64, w: [u8]) -> bool {
+    if p > d.len() || d.len() - p < w.len() { return false }
+    for i in 0..w.len() { if d[p + i] != w[i] { return false } }
+    true
+}
+/// starts_at() for lower-case ASCII `w` and any case in `d`.
+pub fn starts_nocase(d: [u8], p: u64, w: [u8]) -> bool {
+    if p > d.len() || d.len() - p < w.len() { return false }
+    for i in 0..w.len() { if ascii_lower(d[p + i]) != w[i] { return false } }
+    true
+}
+
+/// str.find(byte), or NONE.
+@inline
+pub fn find_byte(d: [u8], from: u64, c: u8) -> u64 {
+    if from >= d.len() { return NONE }
+    let r = std.bytes.find_byte(d, from, d.len(), c)
+    if r == d.len() { NONE } else { r }
+}
+pub fn find(d: [u8], from: u64, w: [u8]) -> u64 {
+    if w.len() == 0 { return if from <= d.len() { from } else { NONE } }
+    let p = from
+    while true {
+        p = find_byte(d, p, w[0])
+        if p == NONE || starts_at(d, p, w) { return p }
+        p += 1
+    }
+    NONE
+}
+
+@inline
+pub fn ascii_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// str.lower()
+pub fn push_lower(mut o: std.bytes.Bytes, d: [u8]) {
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        if b < 0x80 {
+            o.push_byte(ascii_lower(b))
+            i += 1
+            continue
+        }
+        let c = decode(d, i)
+        if c.c == 0x130 {
+            o.push_byte('i')
+            push_cp(mut o, 0x307)
+        } else if c.c == 0x3A3 {
+            push_cp(mut o, if final_sigma(d, i, c.n) { 0x3C2 } else { 0x3C3 })
+        } else { push_cp(mut o, lower_wide(c.c)) }
+        i += c.n
+    }
+}
+fn lower_wide(c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = LOWER.len() / 4
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if LOWER[m * 4 + 1] < c { lo = m + 1 } else { hi = m }
+    }
+    if lo * 4 >= LOWER.len() { return c }
+    let a = LOWER[lo * 4]
+    if c < a || (c - a) % LOWER[lo * 4 + 2] != 0 { return c }
+    LOWER[lo * 4 + 3] + (c - a)
+}
+/// A cased character before and none after, not counting the ones the rule skips.
+fn final_sigma(d: [u8], i: u64, n: u64) -> bool {
+    let p = i
+    let ok = false
+    while p > 0 {
+        let c = before(d, p)
+        if !in_ranges(SKIPPED, c.c) {
+            ok = in_ranges(CASED, c.c)
+            break
+        }
+        p -= c.n
+    }
+    if !ok { return false }
+    let q = i + n
+    while q < d.len() {
+        let c = decode(d, q)
+        if !in_ranges(SKIPPED, c.c) { return !in_ranges(CASED, c.c) }
+        q += c.n
+    }
+    true
+}
+
+// ---- numbers ----
+
+/// What int() makes of a text: decimal digits without leading zeros and a sign, or not a number.
+pub struct Int { pub ok: bool, pub neg: bool, pub digits: Vec<u8> }
+
+/// int(text), with Python's limit on the number of digits.
+pub fn parse_int(d: [u8], limit: u64) -> Int {
+    let r = Int { ok: false, neg: false, digits: [] }
+    let s = strip(d, Sp { a: 0, b: d.len() })
+    let p = s.a
+    if p < s.b && (d[p] == '+' || d[p] == '-') {
+        r.neg = d[p] == '-'
+        p += 1
+    }
+    let seen: u64 = 0
+    let gap = true
+    while p < s.b {
+        let c = decode(d, p)
+        p += c.n
+        if c.c == '_' {
+            if gap { return r }
+            gap = true
+            continue
+        }
+        let v = decimal(c.c)
+        if v == 10 { return r }
+        gap = false
+        seen += 1
+        if v != 0 || r.digits.len() != 0 { r.digits.push('0' + v.to_u8()) }
+    }
+    if gap || (limit != 0 && seen > limit) { return r }
+    if r.digits.len() == 0 { r.neg = false }
+    r.ok = true
+    r
+}
+/// The value if it fits comfortably, or NONE's stand-in: a value beyond every use.
+pub const HUGE: i64 = 0x3FFF_FFFF_FFFF_FFFF
+pub fn Int.small(v: Int) -> i64 {
+    if v.digits.len() > 18 { return if v.neg { -HUGE } else { HUGE } }
+    let n: i64 = 0
+    for b in v.digits { n = n * 10 + (b - '0').to_i64() }
+    if v.neg { -n } else { n }
+}
+/// Adds 1 or subtracts 1.
+pub fn Int.step(mut v: Int, up: bool) {
+    if v.digits.len() == 0 {
+        v.digits.push('1')
+        v.neg = !up
+        return
+    }
+    let i = v.digits.len()
+    if v.neg == up {
+        // towards zero
+        while v.digits[i - 1] == '0' {
+            v.digits[i - 1] = '9'
+            i -= 1
+        }
+        v.digits[i - 1] -= 1
+        if v.digits[0] == '0' { v.digits.drop_front(1) }
+        if v.digits.len() == 0 { v.neg = false }
+        return
+    }
+    while i > 0 && v.digits[i - 1] == '9' {
+        v.digits[i - 1] = '0'
+        i -= 1
+    }
+    if i > 0 { v.digits[i - 1] += 1 } else {
+        v.digits.push('0')
+        v.digits[0] = '1'
+    }
+}
+pub fn Int.zero() -> Int { Int { ok: true, neg: false, digits: [] } }
+pub fn Int.push_to(v: Int, mut o: std.bytes.Bytes) {
+    if v.neg { o.push_byte('-') }
+    if v.digits.len() == 0 { o.push_byte('0') } else { o.push_bytes(v.digits) }
+}
+
+// ---- character references ----
+
+/// The index of an HTML 5 entity name, or NONE. Names may end with ";".
+pub fn entity(w: [u8]) -> u64 {
+    if w.len() == 0 || w[0] >= 128 { return NONE }
+    let names: [u8] = ENT_NAMES
+    let lo = ENT_FIRST[w[0].to_u64()].to_u64()
+    let hi = ENT_FIRST[w[0].to_u64() + 1].to_u64()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let a = ENT_AT[m].to_u64()
+        let n = ENT_AT[m + 1].to_u64() - a
+        let i: u64 = 0
+        while i < n && i < w.len() && names[a + i] == w[i] { i += 1 }
+        if i == n && i == w.len() { return m }
+        if i == n || (i < w.len() && names[a + i] < w[i]) { lo = m + 1 } else { hi = m }
+    }
+    NONE
+}
+pub fn push_entity(mut o: std.bytes.Bytes, k: u64) {
+    let t: [u8] = ENT_TEXT
+    o.push_bytes(t[ENT_TEXT_AT[k].to_u64()..ENT_TEXT_AT[k + 1].to_u64()])
+}
+
+/// The replacement of numeric reference `v` by the HTML 5 rules.
+fn push_ref(mut o: std.bytes.Bytes, v: u32) {
+    let k: u64 = 0
+    while k < BADREF.len() {
+        if BADREF[k] == v {
+            push_cp(mut o, BADREF[k + 1])
+            return
+        }
+        k += 2
+    }
+    if (v >= 0xD800 && v <= 0xDFFF) || v > 0x10FFFF {
+        push_cp(mut o, 0xFFFD)
+        return
+    }
+    for b in BADPOINT { if b == v { return } }
+    push_cp(mut o, v)
+}
+
+/// The digits after "&#" at `p`: where they end, or NONE if there are none.
+fn ref_end(d: [u8], p: u64) -> u64 {
+    let q = p
+    if q < d.len() && (d[q] == 'x' || d[q] == 'X') {
+        q += 1
+        let s = q
+        while q < d.len() && hex(d[q]) < 16 { q += 1 }
+        return if q > s { q } else { NONE }
+    }
+    while q < d.len() && ascii_digit(d[q]) { q += 1 }
+    if q > p { q } else { NONE }
+}
+
+/// Appends the character that the digits d[p..q] name. Fails where int() refuses the length.
+fn push_number(mut o: std.bytes.Bytes, d: [u8], p: u64, q: u64, limit: u64, mut pay: std.bytes.Bytes) fails { Stop } {
+    let v: u32 = 0
+    if d[p] == 'x' || d[p] == 'X' {
+        for i in p + 1..q { v = if v > 0x10FFFF { v } else { v * 16 + hex(d[i]) } }
+    } else {
+        if limit != 0 && q - p > limit {
+            pay.clear()
+            pay.push_bytes(d[p..q])
+            fail Stop { code: E_INT }
+        }
+        for i in p..q { v = if v > 0x10FFFF { v } else { v * 10 + (d[i] - '0').to_u32() } }
+    }
+    push_ref(mut o, v)
+}
+
+/// html.unescape()
+pub fn unescape(mut o: std.bytes.Bytes, d: [u8], limit: u64, mut pay: std.bytes.Bytes) fails { Stop } {
+    let s: u64 = 0
+    let i = find_byte(d, 0, '&')
+    while i != NONE {
+        let p = i + 1
+        if p < d.len() && d[p] == '#' {
+            let q = ref_end(d, p + 1)
+            if q != NONE {
+                o.push_bytes(d[s..i])
+                push_number(mut o, d, p + 1, q, limit, mut pay)?
+                s = if q < d.len() && d[q] == ';' { q + 1 } else { q }
+                i = find_byte(d, s, '&')
+                continue
+            }
+            i = find_byte(d, p, '&')
+            continue
+        }
+        // [^\t\n\f <&#;]{1,32};?
+        let q = p
+        let k: u64 = 0
+        while q < d.len() && k < 32 {
+            let b = d[q]
+            if b == '\t' || b == '\n' || b == 12 || b == ' ' || b == '<' || b == '&' || b == '#' || b == ';' { break }
+            q += decode(d, q).n
+            k += 1
+        }
+        if k == 0 {
+            i = find_byte(d, p, '&')
+            continue
+        }
+        if q < d.len() && d[q] == ';' { q += 1 }
+        let x = q
+        let e = entity(d[p..x])
+        if e == NONE {
+            x -= 1
+            while x > p + 1 {
+                if !cont(d[x]) {
+                    e = entity(d[p..x])
+                    if e != NONE { break }
+                }
+                x -= 1
+            }
+        }
+        if e != NONE {
+            o.push_bytes(d[s..i])
+            push_entity(mut o, e)
+            s = x
+        }
+        i = find_byte(d, q, '&')
+    }
+    o.push_bytes(d[s..])
+}
+
+/// The references of an attribute value: named ones only if they are exact and no "=" follows.
+pub fn unescape_attr(mut o: std.bytes.Bytes, d: [u8], limit: u64, mut pay: std.bytes.Bytes) fails { Stop } {
+    let s: u64 = 0
+    let i = find_byte(d, 0, '&')
+    while i != NONE {
+        let p = i + 1
+        if p < d.len() && d[p] == '#' {
+            let q = ref_end(d, p + 1)
+            if q != NONE {
+                o.push_bytes(d[s..i])
+                push_number(mut o, d, p + 1, q, limit, mut pay)?
+                s = if q < d.len() && d[q] == ';' { q + 1 } else { q }
+                i = find_byte(d, s, '&')
+                continue
+            }
+        } else if p < d.len() && ascii_alpha(d[p]) {
+            let q = p
+            while q < d.len() && ascii_alnum(d[q]) { q += 1 }
+            if q < d.len() && d[q] == ';' { q += 1 }
+            if !(q < d.len() && d[q] == '=' && d[q - 1] != ';') {
+                let e = entity(d[p..q])
+                if e != NONE {
+                    o.push_bytes(d[s..i])
+                    push_entity(mut o, e)
+                    s = q
+                }
+            }
+            i = find_byte(d, q, '&')
+            continue
+        }
+        i = find_byte(d, p, '&')
+    }
+    o.push_bytes(d[s..])
+}

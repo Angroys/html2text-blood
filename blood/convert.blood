@@ -1,0 +1,1098 @@
+/// HTML2Text: what each tag and each piece of text does to the output.
+namespace h2t
+
+// ---- output ----
+
+/// Ends a piece of output that was written from `m` on: one call of self.out.
+fn seal(mut e: Eng, m: u64) needs { Py } fails { Stop } {
+    if hooked(e, H_OUT) {
+        let t = std.bytes.Bytes.with_capacity(e.out.len() - m)
+        t.push_bytes(e.out.view_range(m, e.out.len()))
+        e.out.truncate(m)
+        let _ = ask(mut e, H_OUT, 0, 0, t.view_of())?
+        return
+    }
+    let n = e.out.len()
+    e.ends.push(n)
+    if n > m { e.last_nl = e.out.byte(n - 1) == '\n' }
+}
+pub fn out(mut e: Eng, d: [u8]) needs { Py } fails { Stop } {
+    let m = e.out.len()
+    e.out.push_bytes(d)
+    seal(mut e, m)?
+}
+
+/// self.o(); force 2 is "end".
+pub fn o(mut e: Eng, d: [u8], pure: bool, force: i64) needs { Py } fails { Stop } {
+    if hooked(e, H_O) {
+        let _ = ask(mut e, H_O, if pure { 1 } else { 0 }, force, d)?
+        return
+    }
+    do_o(mut e, d, pure, force)?
+}
+fn put(mut e: Eng, d: [u8]) needs { Py } fails { Stop } { o(mut e, d, false, 0)? }
+/// Writes option `i`, one of those that must be strings, after `before`.
+fn put_mark(mut e: Eng, i: u64, before: str) needs { Py } fails { Stop } {
+    if (e.c.bad >> i) & 1 != 0 {
+        // None is as good as "" until something is added to it.
+        if before.len() != 0 { fail Stop { code: E_TYPE } }
+        if hooked(e, H_O) {
+            let _ = ask(mut e, H_O, 2, 0, "")?
+            return
+        }
+        if (e.c.bad >> (i + 8)) & 1 != 0 || e.has_abbr || (e.c.google_doc && e.quiet == 0) { fail Stop { code: E_TYPE } }
+        return
+    }
+    let t = std.bytes.Bytes.new()
+    t.push_str(before)
+    t.push_bytes(match i {
+        1 => e.c.emphasis_mark,
+        2 => e.c.strong_mark,
+        4 => e.c.open_quote,
+        _ => e.c.close_quote,
+    })
+    put(mut e, t)?
+}
+
+/// Whitespace runs as single spaces.
+fn collapse(mut t: std.bytes.Bytes, d: [u8]) {
+    let s: u64 = 0
+    let i: u64 = 0
+    let n = d.len()
+    while i < n {
+        let b = d[i]
+        if b > 32 && b < 0x80 {
+            i += 1
+            continue
+        }
+        let c = decode(d, i)
+        if !is_space(c.c) || (b == ' ' && i + 1 < n && d[i + 1] > 32 && d[i + 1] < 0x80) {
+            i += c.n
+            continue
+        }
+        t.push_bytes(d[s..i])
+        t.push_byte(' ')
+        i = skip_space(d, i)
+        s = i
+    }
+    t.push_bytes(d[s..n])
+}
+
+/// ">" * blockquote, and " " unless the text brings its own ">".
+fn quote_prefix(e: Eng, mut q: std.bytes.Bytes, own: bool) {
+    let k: i64 = 0
+    while k < e.blockquote {
+        q.push_byte('>')
+        k += 1
+    }
+    if !own && e.blockquote != 0 { q.push_byte(' ') }
+}
+
+pub fn do_o(mut e: Eng, d: [u8], pure: bool, force: i64) needs { Py } fails { Stop } {
+    if e.has_abbr { e.abbr_data.push_bytes(d) }
+    if e.quiet != 0 { return }
+    let s = d
+    if e.c.google_doc {
+        let l = skip_space(d, 0)
+        if e.drop_white_space != 0 && !(e.pre || e.code) { s = d[l..] }
+        if l < d.len() { e.drop_white_space = 0 }
+    }
+    let flat = pure && !e.pre
+    if flat {
+        let l = skip_space(s, 0)
+        if l > 0 {
+            e.space = true
+            s = s[l..]
+        }
+    }
+    if s.len() == 0 && force == 0 { return }
+    if e.pre || e.startpre { return pre_o(mut e, s, flat, force)? }
+    let q = std.mem.take(mut e.b1)
+    q.clear()
+    if e.p_p != 0 && e.blockquote != 0 { quote_prefix(e, mut q, force != 0 && s.len() != 0 && s[0] == '>') }
+    let r = try finish_o(mut e, s, flat, force, q.view_of())
+    e.b1 = move q
+    r?
+}
+
+/// o() inside <pre>.
+fn pre_o(mut e: Eng, d: [u8], flat: bool, force: i64) needs { Py } fails { Stop } {
+    let t = std.bytes.Bytes.with_capacity(d.len() + 16)
+    if e.startpre && !starts_at(d, 0, "\n") && !starts_at(d, 0, "\r\n") { t.push_byte('\n') }
+    if flat { collapse(mut t, d) } else { t.push_bytes(d) }
+    if e.startpre && e.c.mark_code {
+        out(mut e, "\n[code]")?
+        e.p_p = 0
+    }
+    let q = std.bytes.Bytes.new()
+    quote_prefix(e, mut q, force != 0 && t.len() != 0 && t.byte(0) == '>')
+    if e.pre {
+        if e.list.len() != 0 { q.push_bytes(e.list_code_indent) }
+        if !e.c.backquote_code_style { q.push_str("    ") }
+        let u = std.bytes.Bytes.with_capacity(t.len() + 64)
+        for b in t.view_of() {
+            u.push_byte(b)
+            if b == '\n' { u.push_bytes(q) }
+        }
+        t = move u
+        e.pre_indent.clear()
+        e.pre_indent.push_bytes(q)
+    }
+    let from: u64 = 0
+    if e.startpre {
+        e.startpre = false
+        if e.c.backquote_code_style {
+            fence(mut e)?
+            e.p_p = 0
+        } else if e.list.len() != 0 {
+            // lstrip("\n" + pre_indent)
+            while from < t.len() {
+                let c = decode(t, from)
+                if c.c != '\n' && find(e.pre_indent, 0, t.view_range(from, from + c.n)) == NONE { break }
+                from += c.n
+            }
+        }
+    }
+    finish_o(mut e, t.view_range(from, t.len()), false, force, q.view_of())?
+}
+fn fence(mut e: Eng) needs { Py } fails { Stop } {
+    let m = e.out.len()
+    e.out.push_byte('\n')
+    e.out.push_bytes(e.pre_indent)
+    e.out.push_str("```")
+    seal(mut e, m)?
+}
+
+fn finish_o(mut e: Eng, s: [u8], flat: bool, force: i64, bq: [u8]) needs { Py } fails { Stop } {
+    if e.start {
+        e.space = false
+        e.p_p = 0
+        e.start = false
+    }
+    if force == 2 {
+        e.p_p = 0
+        out(mut e, "\n")?
+        e.space = false
+    }
+    if e.p_p != 0 {
+        let m = e.out.len()
+        let k: i64 = 0
+        while k < e.p_p {
+            e.out.push_bytes(e.br_toggle)
+            e.out.push_byte('\n')
+            e.out.push_bytes(bq)
+            k += 1
+        }
+        seal(mut e, m)?
+        e.space = false
+        e.br_toggle.clear()
+    }
+    if e.space {
+        if !e.last_nl { out(mut e, " ")? }
+        e.space = false
+    }
+    if e.a.len() != 0 && ((e.p_p == 2 && e.c.links_each_paragraph) || force == 2) { links(mut e, force)? }
+    if force == 2 && e.abbrs.len() != 0 {
+        for i in 0..e.abbrs.len() {
+            let m = e.out.len()
+            e.out.push_str("  *[")
+            e.out.push_bytes(e.abbrs.key(i))
+            e.out.push_str("]: ")
+            e.out.push_bytes(e.abbrs.val(i))
+            e.out.push_byte('\n')
+            seal(mut e, m)?
+        }
+    }
+    e.p_p = 0
+    let m = e.out.len()
+    if flat { collapse(mut e.out, s) } else { e.out.push_bytes(s) }
+    seal(mut e, m)?
+    e.outcount += 1
+}
+
+/// The reference links that have not been written yet.
+fn links(mut e: Eng, force: i64) needs { Py } fails { Stop } {
+    if force == 2 { out(mut e, "\n")? }
+    let kept: Vec<u64> = []
+    let n = e.a.len()
+    for i in 0..n {
+        if i >= e.a.len() { break }
+        if e.outcount <= e.a[i].outcount {
+            kept.push(i)
+            continue
+        }
+        let h = e.a[i].attrs.at("href")
+        if h == NONE { return no_key(mut e, "href")? }
+        let m = e.out.len()
+        e.out.push_str("   [")
+        e.out.push_i64(e.a[i].count)
+        e.out.push_str("]: ")
+        let base = std.mem.take(mut e.c.baseurl)
+        let r = try urljoin(mut e.out, base, e.a[i].attrs.val(h))
+        e.c.baseurl = move base
+        if r is .Err(x) {
+            e.out.truncate(m)
+            let u = std.bytes.Bytes.new()
+            u.push_bytes(e.a[i].attrs.val(h))
+            return url_error(mut e, u.view_of(), x)?
+        }
+        seal(mut e, m)?
+        if i >= e.a.len() { break }
+        let t = e.a[i].attrs.at("title")
+        if t != NONE && e.a[i].attrs.has(t) {
+            m = e.out.len()
+            e.out.push_str(" (")
+            e.out.push_bytes(e.a[i].attrs.val(t))
+            e.out.push_byte(')')
+            seal(mut e, m)?
+        }
+        out(mut e, "\n")?
+    }
+    if kept.len() != n { out(mut e, "\n")? }
+    if kept.len() == 0 { e.a.clear() } else if kept.len() != n {
+        let old = std.mem.take(mut e.a)
+        let k: u64 = 0
+        let i: u64 = 0
+        for x in move old {
+            if k < kept.len() && kept[k] == i {
+                k += 1
+                e.a.push(move x)
+            }
+            i += 1
+        }
+    }
+}
+fn no_key(mut e: Eng, k: str) fails { Stop } {
+    e.pay.clear()
+    e.pay.push_str(k)
+    fail Stop { code: E_KEY }
+}
+fn url_error(mut e: Eng, url: [u8], x: Stop) fails { Stop } {
+    e.pay.clear()
+    put_item(mut e.pay, e.c.baseurl)
+    put_item(mut e.pay, url)
+    fail x
+}
+/// Appends escape_md(urljoin(baseurl, url)).
+fn put_url(mut e: Eng, mut t: std.bytes.Bytes, url: [u8]) fails { Stop } {
+    if e.c.baseurl.len() == 0 {
+        escape_md(mut t, url)
+        return
+    }
+    let u = std.bytes.Bytes.new()
+    let r = try urljoin(mut u, e.c.baseurl, url)
+    if r is .Err(x) { return url_error(mut e, url, x)? }
+    escape_md(mut t, u)
+}
+
+// ---- small methods ----
+
+pub fn pbr(mut e: Eng) needs { Py } fails { Stop } {
+    if hooked(e, H_PBR) {
+        let _ = ask(mut e, H_PBR, 0, 0, "")?
+        return
+    }
+    do_pbr(mut e)
+}
+pub fn do_pbr(mut e: Eng) { if e.p_p == 0 { e.p_p = 1 } }
+pub fn p(mut e: Eng) needs { Py } fails { Stop } {
+    if hooked(e, H_P) {
+        let _ = ask(mut e, H_P, 0, 0, "")?
+        return
+    }
+    do_p(mut e)
+}
+pub fn do_p(mut e: Eng) { e.p_p = if e.c.single_line_break { 1 } else { 2 } }
+pub fn soft_br(mut e: Eng) needs { Py } fails { Stop } {
+    if hooked(e, H_SOFT) {
+        let _ = ask(mut e, H_SOFT, 0, 0, "")?
+        return
+    }
+    do_soft_br(mut e)?
+}
+pub fn do_soft_br(mut e: Eng) needs { Py } fails { Stop } {
+    pbr(mut e)?
+    e.br_toggle.clear()
+    e.br_toggle.push_str("  ")
+}
+
+/// self.absolute_url_matcher: ^[a-zA-Z+]+://
+fn absolute(d: [u8]) -> bool {
+    let i: u64 = 0
+    while i < d.len() && (ascii_alpha(d[i]) || d[i] == '+') { i += 1 }
+    i > 0 && starts_at(d, i, "://")
+}
+
+// ---- text ----
+
+pub fn data(mut e: Eng, d: [u8], entity_char: bool) needs { Py } fails { Stop } {
+    if hooked(e, H_DATA) {
+        let _ = ask(mut e, H_DATA, if entity_char { 1 } else { 0 }, 0, d)?
+        return
+    }
+    do_data(mut e, d, entity_char)?
+}
+pub fn do_data(mut e: Eng, src: [u8], entity_char: bool) needs { Py } fails { Stop } {
+    if src.len() == 0 { return }
+    let d = src
+    let spaced = std.bytes.Bytes.new()
+    if e.stressed {
+        let s = strip(d, Sp { a: 0, b: d.len() })
+        d = d[s.a..s.b]
+        e.stressed = false
+        e.was_stressed = true
+    } else if e.was_stressed {
+        let c = decode(d, 0).c
+        let odd = c < 0x80 && is_mark(c.to_u8())
+        if !odd && !is_space(c) && !plain_tag(e.tag) {
+            spaced.push_byte(' ')
+            spaced.push_bytes(d)
+            d = spaced.view_of()
+        }
+        e.was_stressed = false
+    }
+    if e.style != 0 { read_css(mut e.sheet, d) }
+    if e.has_auto {
+        if e.c.use_automatic_links && same(e.auto, d) && absolute(d) {
+            let t = std.bytes.Bytes.with_capacity(d.len() + 2)
+            t.push_byte('<')
+            t.push_bytes(d)
+            t.push_byte('>')
+            put(mut e, t)?
+            e.empty_link = false
+            return
+        }
+        open_link(mut e)?
+    }
+    let esc = std.mem.take(mut e.b2)
+    esc.clear()
+    if !e.code && !e.pre && !entity_char && escape_section(mut esc, d, e.c.escape_snob) { d = esc.view_of() }
+    e.prec.clear()
+    e.prec.push_bytes(d)
+    let r = try o(mut e, d, true, 0)
+    e.b2 = move esc
+    r?
+}
+/// ] [ ( ) { } . ! ?
+fn is_mark(b: u8) -> bool { b == ']' || b == '[' || b == '(' || b == ')' || b == '{' || b == '}' || b == '.' || b == '!' || b == '?' }
+fn plain_tag(t: [u8]) -> bool { hn(t) != 0 || same(t, "a") || same(t, "code") || same(t, "pre") }
+
+/// The link that has been held back is a normal one.
+fn open_link(mut e: Eng) needs { Py } fails { Stop } {
+    put(mut e, "[")?
+    e.has_auto = false
+    e.empty_link = false
+}
+
+/// HTML 5 rules for a control character, as far as html2text applies them; 0 if there is none.
+fn control(e: Eng, c: u32) -> u32 {
+    if e.c.own_tables {
+        let k = std.bytes.Bytes.new()
+        k.push_u64(c.to_u64())
+        let i = e.c.controls.at(k)
+        return if i == NONE { c } else { parse_int(e.c.controls.val(i), 0).small().to_u32() }
+    }
+    if c < 0x80 || c > 0x9F || c == 0x81 || c == 0x8D || c == 0x8F || c == 0x90 || c == 0x9D { return c }
+    let k: u64 = 0
+    while k < BADREF.len() {
+        if BADREF[k] == c { return BADREF[k + 1] }
+        k += 2
+    }
+    c
+}
+
+/// config.UNIFIABLE as it is shipped: names, code points and what they become.
+struct Plain { name: str, cp: u32, to: str }
+fn plain_of(name: [u8], cp: u32) -> Option<str> {
+    // By code point; `name` is only looked at when cp is 0.
+    let c = cp
+    if c == 0 {
+        let long = name.len() > 6 || name.len() < 3
+        if long { return .None }
+        c = name_cp(name)
+        if c == 0 { return .None }
+    }
+    if c < 0xA0 { return .None }
+    match c {
+        0x2019 | 0x2018 => .Some("'"),
+        0x201D | 0x201C => .Some("\""),
+        0xA9 => .Some("(C)"),
+        0x2014 => .Some("--"),
+        0x2192 => .Some("->"),
+        0x2190 => .Some("<-"),
+        0xB7 => .Some("*"),
+        0x2013 => .Some("-"),
+        0x153 => .Some("oe"),
+        0xE6 => .Some("ae"),
+        0xE0 | 0xE1 | 0xE2 | 0xE3 | 0xE4 | 0xE5 => .Some("a"),
+        0xE8 | 0xE9 | 0xEA | 0xEB => .Some("e"),
+        0xEC | 0xED | 0xEE | 0xEF => .Some("i"),
+        0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 => .Some("o"),
+        0xF9 | 0xFA | 0xFB | 0xFC => .Some("u"),
+        0x200E | 0x200F => .Some(""),
+        _ => .None,
+    }
+}
+fn name_cp(n: [u8]) -> u32 {
+    let ok = false
+    for w in ["rsquo", "lsquo", "rdquo", "ldquo", "copy", "mdash", "rarr", "larr", "middot", "ndash", "oelig", "aelig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "ograve", "oacute", "ocirc", "otilde", "ouml", "ugrave", "uacute", "ucirc", "uuml", "lrm", "rlm"] {
+        if same(n, w) { ok = true }
+    }
+    if !ok { return 0 }
+    let k = std.bytes.Bytes.new()
+    k.push_bytes(n)
+    k.push_byte(';')
+    let i = entity(k)
+    let t: [u8] = ENT_TEXT
+    if i == NONE { 0 } else { decode(t, ENT_TEXT_AT[i].to_u64()).c }
+}
+
+/// Appends charref(name): `name` is what follows "&#".
+pub fn do_charref(mut e: Eng, mut t: std.bytes.Bytes, name: [u8]) fails { Stop } {
+    if name.len() == 0 { fail Stop { code: E_STRING } }
+    let c: u32 = 0
+    if name[0] == 'x' || name[0] == 'X' {
+        let ok = name.len() > 1
+        for b in name[1..] {
+            if hex(b) == 16 { ok = false } else if c <= 0x10FFFF { c = c * 16 + hex(b) }
+        }
+        if !ok {
+            e.pay.clear()
+            e.pay.push_bytes(name[1..])
+            fail Stop { code: E_HEX }
+        }
+    } else {
+        let ok = e.c.digits == 0 || name.len() <= e.c.digits
+        for b in name {
+            if !ascii_digit(b) { ok = false } else if c <= 0x10FFFF { c = c * 10 + (b - '0').to_u32() }
+        }
+        if !ok {
+            e.pay.clear()
+            e.pay.push_bytes(name)
+            fail Stop { code: E_INT }
+        }
+    }
+    if c == 0 || c >= 0x110000 || (c >= 0xD800 && c < 0xE000) { c = 0xFFFD }
+    c = control(e, c)
+    if !e.c.unicode_snob {
+        if e.c.own_tables {
+            let k = std.bytes.Bytes.new()
+            k.push_u64(c.to_u64())
+            let i = e.c.unifiable_n.at(k)
+            if i != NONE {
+                t.push_bytes(e.c.unifiable_n.val(i))
+                return
+            }
+        } else if plain_of("", c) is .Some(w) {
+            t.push_str(w)
+            return
+        }
+    }
+    push_cp(mut t, c)
+}
+/// Appends entityref(name).
+pub fn do_entityref(mut e: Eng, mut t: std.bytes.Bytes, name: [u8]) fails { Stop } {
+    let nbsp = same(name, "nbsp")
+    if e.c.own_tables {
+        let i = e.c.unifiable.at(name)
+        if (!e.c.unicode_snob || nbsp) && i != NONE {
+            t.push_bytes(e.c.unifiable.val(i))
+            return
+        }
+        if nbsp { return no_key(mut e, "nbsp")? }
+    } else if nbsp {
+        t.push_str("&nbsp_place_holder;")
+        return
+    } else if !e.c.unicode_snob {
+        if plain_of(name, 0) is .Some(w) {
+            t.push_str(w)
+            return
+        }
+    }
+    let k = std.bytes.Bytes.with_capacity(name.len() + 1)
+    k.push_bytes(name)
+    k.push_byte(';')
+    let i = entity(k)
+    if i != NONE { push_entity(mut t, i) } else {
+        t.push_byte('&')
+        t.push_bytes(k)
+    }
+}
+
+/// handle_charref() and handle_entityref()
+pub fn charref(mut e: Eng, name: [u8]) needs { Py } fails { Stop } {
+    if hooked(e, H_HCHARREF) {
+        let _ = ask(mut e, H_HCHARREF, 0, 0, name)?
+        return
+    }
+    do_handle_ref(mut e, name, true)?
+}
+pub fn entityref(mut e: Eng, name: [u8]) needs { Py } fails { Stop } {
+    if hooked(e, H_HENTREF) {
+        let _ = ask(mut e, H_HENTREF, 0, 0, name)?
+        return
+    }
+    do_handle_ref(mut e, name, false)?
+}
+pub fn do_handle_ref(mut e: Eng, name: [u8], number: bool) needs { Py } fails { Stop } {
+    let t = std.bytes.Bytes.new()
+    let h = if number { H_CHARREF } else { H_ENTREF }
+    if hooked(e, h) {
+        let _ = ask(mut e, h, 0, 0, name)?
+        t.push_bytes(e.reply)
+    } else if number { do_charref(mut e, mut t, name)? } else { do_entityref(mut e, mut t, name)? }
+    if t.len() != 0 || number { data(mut e, t, true)? }
+}
+
+// ---- links ----
+
+fn href_hash(t: Dict) -> u64 {
+    let i = t.at("href")
+    if i == NONE { 0 } else if t.has(i) { hash(t.val(i), 1) } else { 1 }
+}
+fn same_entry(a: Dict, b: Dict, k: str) -> bool {
+    let i = a.at(k)
+    let j = b.at(k)
+    if i == NONE || j == NONE { return i == j }
+    a.has(i) == b.has(j) && same(a.val(i), b.val(j))
+}
+/// previousIndex()
+pub fn do_previous(e: Eng, t: Dict) -> u64 {
+    if t.at("href") == NONE { return NONE }
+    let h = href_hash(t)
+    for i in 0..e.a.len() {
+        if e.a[i].hash == h && same_entry(e.a[i].attrs, t, "href") && same_entry(e.a[i].attrs, t, "title") { return i }
+    }
+    NONE
+}
+/// The number of the reference link with these attributes, which may be a new one.
+fn reference(mut e: Eng, t: Dict) -> i64 needs { Py } fails { Stop } {
+    let i: u64 = NONE
+    if hooked(e, H_PREV) {
+        let s = std.bytes.Bytes.new()
+        put_dict(mut s, t)
+        let r = ask(mut e, H_PREV, 0, 0, s)?
+        if r > 0 { i = (r - 1).to_u64() }
+        if i != NONE && i >= e.a.len() { fail Stop { code: E_INDEX } }
+    } else { i = do_previous(e, t) }
+    if i != NONE { return e.a[i].count }
+    e.acount += 1
+    let count = e.acount
+    let outcount = e.outcount
+    e.a.push(Anchor { attrs: t.clone(), count, outcount, hash: href_hash(t) })
+    count
+}
+
+// ---- emphasis from styles ----
+
+pub fn emphasis(mut e: Eng, start: bool, style: Dict, parent: Dict) needs { Py } fails { Stop } {
+    if hooked(e, H_EMPH) {
+        let s = std.bytes.Bytes.new()
+        put_dict(mut s, style)
+        put_dict(mut s, parent)
+        let _ = ask(mut e, H_EMPH, if start { 1 } else { 0 }, 0, s)?
+        return
+    }
+    do_emphasis(mut e, start, style, parent)?
+}
+pub fn do_emphasis(mut e: Eng, start: bool, style: Dict, parent: Dict) needs { Py } fails { Stop } {
+    let strike = e.c.hide_strikethrough && emphasised(style, "line-through")
+    let bold = false
+    for m in e.c.bold { if emphasised(style, m) && !emphasised(parent, m) { bold = true } }
+    let italic = emphasised(style, "italic") && !emphasised(parent, "italic")
+    let fixed = fixed_width(style) && !fixed_width(parent) && !e.pre
+    if start {
+        if bold || italic || fixed { e.emphasis += 1 }
+        if strike { e.quiet += 1 }
+        if italic {
+            put_mark(mut e, 1, "")?
+            e.drop_white_space += 1
+        }
+        if bold {
+            put_mark(mut e, 2, "")?
+            e.drop_white_space += 1
+        }
+        if fixed {
+            put(mut e, "`")?
+            e.drop_white_space += 1
+            e.code = true
+        }
+        return
+    }
+    if bold || italic || fixed {
+        e.emphasis -= 1
+        e.space = false
+    }
+    if fixed {
+        if e.drop_white_space != 0 { e.drop_white_space -= 1 } else { put(mut e, "`")? }
+        e.code = false
+    }
+    if bold { if e.drop_white_space != 0 { e.drop_white_space -= 1 } else { put_mark(mut e, 2, "")? } }
+    if italic { if e.drop_white_space != 0 { e.drop_white_space -= 1 } else { put_mark(mut e, 1, "")? } }
+    if (bold || italic) && e.emphasis == 0 { put(mut e, " ")? }
+    if strike { e.quiet -= 1 }
+}
+
+/// google_nest_count()
+pub fn nest_count(mut e: Eng, style: Dict) -> i64 needs { Py } fails { Stop } {
+    if hooked(e, H_NEST) {
+        let s = std.bytes.Bytes.new()
+        put_dict(mut s, style)
+        let _ = ask(mut e, H_NEST, 0, 0, s)?
+        return parse_int(e.reply, 0).small()
+    }
+    do_nest_count(mut e, style)?
+}
+pub fn do_nest_count(mut e: Eng, style: Dict) -> i64 fails { Stop } {
+    let i = style.at("margin-left")
+    if i == NONE { return 0 }
+    let v = style.val(i)
+    let n = v.len()
+    if n > 0 { n -= before(v, n).n }
+    if n > 0 { n -= before(v[..n], n).n }
+    let x = parse_int(v[..n], e.c.digits)
+    if !x.ok {
+        e.pay.clear()
+        e.pay.push_bytes(v[..n])
+        fail Stop { code: E_INT }
+    }
+    let k = e.c.google_list_indent
+    if k == 0 { fail Stop { code: E_ZERO } }
+    let a = x.small()
+    let q = a / k
+    if a % k != 0 && (a < 0) != (k < 0) { q - 1 } else { q }
+}
+
+// ---- tags ----
+
+fn named(mut e: Eng, open: str, tag: [u8], close: str) needs { Py } fails { Stop } {
+    let t = std.bytes.Bytes.new()
+    t.push_str(open)
+    t.push_bytes(tag)
+    t.push_str(close)
+    put(mut e, t)?
+}
+
+/// self.handle_tag()
+pub fn tag(mut e: Eng, name: [u8], mut at: Dict, start: bool) needs { Py } fails { Stop } {
+    if hooked(e, H_TAG) {
+        let s = std.bytes.Bytes.new()
+        put_item(mut s, name)
+        put_dict(mut s, at)
+        let _ = ask(mut e, H_TAG, if start { 1 } else { 0 }, 0, s)?
+        return
+    }
+    do_tag(mut e, name, mut at, start)?
+}
+
+/// A heading's "## ".
+fn hashes(mut e: Eng, n: u64) needs { Py } fails { Stop } {
+    let t = std.bytes.Bytes.new()
+    for _ in 0..n { t.push_byte('#') }
+    t.push_byte(' ')
+    put(mut e, t)?
+}
+
+pub fn do_tag(mut e: Eng, name: [u8], mut at: Dict, start: bool) needs { Py } fails { Stop } {
+    e.tag.clear()
+    e.tag.push_bytes(name)
+    if hooked(e, H_CALLBACK) {
+        let s = std.bytes.Bytes.new()
+        put_item(mut s, name)
+        put_dict(mut s, at)
+        let r = ask(mut e, H_CALLBACK, if start { 1 } else { 0 }, 0, s)?
+        if r & 2 != 0 {
+            // The callback changed the attributes.
+            at.clear()
+            let p: u64 = 0
+            next_dict(e.reply, mut p, mut at)
+        }
+        if r & 1 != 0 { return }
+    }
+    if name.len() == 0 { fail Stop { code: E_STRING } }
+    if start && e.has_auto && !(same(name, "p") || same(name, "div") || same(name, "style") || same(name, "dl") || same(name, "dt")) && (!same(name, "img") || e.c.ignore_images) {
+        open_link(mut e)?
+    }
+    if !e.c.google_doc {
+        let none = Dict.new(0)
+        return do_tag2(mut e, name, mut at, start, none, none)?
+    }
+    let parent = Dict.new(e.seed)
+    if start {
+        if e.tag_stack.len() != 0 { parent = e.tag_stack[e.tag_stack.len() - 1].style.clone() }
+        let style = element_style(at, e.sheet, parent)?
+        let k = e.tag_stack.len()
+        e.tag_stack.push(Open { tag: std.bytes.Bytes.into_vec(copy(name)), attrs: at.clone(), style: style.clone() })
+        let r = try do_tag2(mut e, name, mut at, start, style, parent)
+        // The attributes on the stack are the same dict as `at`.
+        if k < e.tag_stack.len() && (same(name, "a") || same(name, "img")) { e.tag_stack[k].attrs = at.clone() }
+        r?
+        return
+    }
+    let style = Dict.new(e.seed)
+    if e.tag_stack.len() != 0 {
+        let x = e.tag_stack.pop() ?? Open { tag: [], attrs: Dict.new(0), style: Dict.new(0) }
+        let Open { tag: _, attrs, style: st } = move x
+        at = move attrs
+        style = move st
+    } else { at.clear() }
+    if e.tag_stack.len() != 0 { parent = e.tag_stack[e.tag_stack.len() - 1].style.clone() }
+    do_tag2(mut e, name, mut at, start, style, parent)?
+}
+pub fn copy(d: [u8]) -> std.bytes.Bytes {
+    let t = std.bytes.Bytes.with_capacity(d.len())
+    t.push_bytes(d)
+    t
+}
+
+/// What a tag's first letters say it can be, so that most tests are skipped.
+fn do_tag2(mut e: Eng, name: [u8], mut at: Dict, start: bool, style: Dict, parent: Dict) needs { Py } fails { Stop } {
+    let google = e.c.google_doc
+    let h = hn(name)
+    if h != 0 {
+        if e.astack.len() != 0 {
+            if start {
+                e.inheader = true
+                let n = e.ends.len()
+                let from = if n > 1 { e.ends[n - 2] } else { 0 }
+                if n > 0 && e.ends[n - 1] - from == 1 && e.out.byte(from) == '[' {
+                    e.ends.truncate(n - 1)
+                    e.out.truncate(from)
+                    e.space = false
+                    hashes(mut e, h)?
+                    put(mut e, "[")?
+                }
+            } else {
+                e.p_p = 0
+                e.inheader = false
+                return
+            }
+        } else {
+            p(mut e)?
+            if start {
+                e.inheader = true
+                hashes(mut e, h)?
+            } else {
+                e.inheader = false
+                return
+            }
+        }
+    }
+    if same(name, "p") || same(name, "div") {
+        if google {
+            if start && style.at("height") != NONE { p(mut e)? } else { soft_br(mut e)? }
+        } else if e.astack.len() == 0 && !e.split_next_td { p(mut e)? }
+    }
+    if start && same(name, "br") { put(mut e, if e.blockquote > 0 { "  \n> " } else { "  \n" })? }
+    if start && same(name, "hr") {
+        p(mut e)?
+        put(mut e, "* * *")?
+        p(mut e)?
+    }
+    let one: i64 = if start { 1 } else { -1 }
+    if same(name, "head") || same(name, "style") || same(name, "script") { e.quiet += one }
+    if same(name, "style") { e.style += one }
+    if same(name, "body") { e.quiet = 0 }
+    if same(name, "blockquote") {
+        if start {
+            p(mut e)?
+            o(mut e, "> ", false, 1)?
+            e.start = true
+            e.blockquote += 1
+        } else {
+            e.blockquote -= 1
+            p(mut e)?
+        }
+    }
+    if !e.c.ignore_emphasis {
+        if same(name, "em") || same(name, "i") || same(name, "u") {
+            let space = false
+            if start && e.prec.len() != 0 {
+                let c = before(e.prec, e.prec.len()).c
+                space = !((c >= 9 && c <= 13) || c == ' ' || is_punct(c))
+            }
+            if space && e.c.bad & 2 == 0 { e.prec.push_byte(' ') }
+            put_mark(mut e, 1, if space { " " } else { "" })?
+            if start { e.stressed = true }
+        }
+        if same(name, "strong") || same(name, "b") {
+            let space = false
+            if start && e.prec.len() != 0 {
+                if e.c.bad & 4 != 0 { fail Stop { code: E_TYPE } }
+                space = e.c.strong_mark.len() != 0 && before(e.prec, e.prec.len()).c == decode(e.c.strong_mark, 0).c
+            }
+            if space { e.prec.push_byte(' ') }
+            put_mark(mut e, 2, if space { " " } else { "" })?
+            if start { e.stressed = true }
+        }
+    }
+    if same(name, "del") || same(name, "strike") || same(name, "s") {
+        if start && e.prec.len() != 0 && e.prec.byte(e.prec.len() - 1) == '~' {
+            e.prec.push_byte(' ')
+            put(mut e, " ~~")?
+        } else { put(mut e, "~~")? }
+        if start { e.stressed = true }
+    }
+    if google && !e.inheader { emphasis(mut e, start, style, parent)? }
+    if !e.pre && (same(name, "kbd") || same(name, "code") || same(name, "tt")) {
+        put(mut e, "`")?
+        e.code = !e.code
+    }
+    if same(name, "abbr") { abbr(mut e, at, start) }
+    if same(name, "q") {
+        put_mark(mut e, if e.quote { 5 } else { 4 }, "")?
+        e.quote = !e.quote
+    }
+    if same(name, "a") && !e.c.ignore_links { if start { link_start(mut e, mut at)? } else { link_end(mut e)? } }
+    if start && same(name, "img") && !e.c.ignore_images {
+        if image(mut e, mut at)? { return }
+    }
+    if same(name, "dl") && start { p(mut e)? }
+    if same(name, "dt") && !start { pbr(mut e)? }
+    if same(name, "dd") { if start { put(mut e, "    ")? } else { pbr(mut e)? } }
+    if same(name, "ol") || same(name, "ul") {
+        if e.list.len() == 0 && !e.last_list { p(mut e)? }
+        if start {
+            let kind: u8 = if google { list_style(style) } else if name[0] == 'u' { 1 } else { 2 }
+            let num = numbering(at, e.c.digits)?
+            e.list.push(Item { kind, num })
+        } else if e.list.len() != 0 {
+            e.list.truncate(e.list.len() - 1)
+            if !google && e.list.len() == 0 { put(mut e, "\n")? }
+        }
+        e.last_list = true
+    } else { e.last_list = false }
+    if same(name, "li") { list_item(mut e, start, style)? }
+    if same(name, "table") || same(name, "tr") || same(name, "td") || same(name, "th") { table_tag(mut e, name, start)? }
+    if same(name, "pre") {
+        if start {
+            e.startpre = true
+            e.pre = true
+            e.pre_indent.clear()
+        } else {
+            e.pre = false
+            if e.c.backquote_code_style { fence(mut e)? }
+            if e.c.mark_code { out(mut e, "\n[/code]")? }
+        }
+        p(mut e)?
+    }
+    if e.c.include_sup_sub && (same(name, "sup") || same(name, "sub")) { named(mut e, if start { "<" } else { "</" }, name, ">")? }
+}
+
+fn abbr(mut e: Eng, at: Dict, start: bool) {
+    if start {
+        e.has_title = false
+        e.has_abbr = true
+        e.abbr_data.clear()
+        let i = at.at("title")
+        if i != NONE && at.has(i) {
+            e.has_title = true
+            e.abbr_title.clear()
+            e.abbr_title.push_bytes(at.val(i))
+        }
+        return
+    }
+    if e.has_title {
+        e.abbrs.put(e.abbr_data, e.abbr_title)
+        e.has_title = false
+    }
+    e.has_abbr = false
+}
+
+fn link_start(mut e: Eng, mut at: Dict) needs { Py } fails { Stop } {
+    let i = at.at("href")
+    if i == NONE || !at.has(i) || (e.c.skip_internal_links && starts_at(at.val(i), 0, "#")) || (e.c.ignore_mailto_links && starts_at(at.val(i), 0, "mailto:")) {
+        e.astack.push(.None)
+        return
+    }
+    e.auto.clear()
+    e.auto.push_bytes(at.val(i))
+    e.has_auto = true
+    e.empty_link = true
+    if e.c.protect_links {
+        let t = std.bytes.Bytes.new()
+        t.push_byte('<')
+        t.push_bytes(at.val(i))
+        t.push_byte('>')
+        at.set(i, t)
+    }
+    e.astack.push(.Some(at.clone()))
+}
+fn link_end(mut e: Eng) needs { Py } fails { Stop } {
+    if e.astack.len() == 0 { return }
+    let top = e.astack.pop() ?? Option<Dict>.None
+    if e.has_auto && e.auto.len() != 0 && !e.empty_link {
+        e.has_auto = false
+        return
+    }
+    let .Some(a) = move top else { return }
+    if a.len() == 0 { return }
+    if e.empty_link { open_link(mut e)? }
+    if !e.c.inline_links {
+        let n = reference(mut e, a)?
+        let t = std.bytes.Bytes.new()
+        t.push_str("][")
+        t.push_i64(n)
+        t.push_byte(']')
+        put(mut e, t)?
+        return
+    }
+    e.p_p = 0
+    let t = std.bytes.Bytes.new()
+    t.push_str("](")
+    let h = a.at("href")
+    if h == NONE { return no_key(mut e, "href")? }
+    put_url(mut e, mut t, a.val(h))?
+    let i = a.at("title")
+    if i != NONE && skip_space(a.val(i), 0) < a.val(i).len() {
+        t.push_str(" \"")
+        escape_md(mut t, a.val(i))
+        t.push_byte('"')
+    }
+    t.push_byte(')')
+    put(mut e, t)?
+}
+
+/// Whether handle_tag() ends here.
+fn image(mut e: Eng, mut at: Dict) -> bool needs { Py } fails { Stop } {
+    let i = at.at("src")
+    if i == NONE || !at.has(i) { return false }
+    let src = copy(at.val(i))
+    if !e.c.images_to_alt { at.put("href", src) }
+    let alt = std.bytes.Bytes.new()
+    let k = at.at("alt")
+    let bad = false
+    if k != NONE && at.val(k).len() != 0 { alt.push_bytes(at.val(k)) } else {
+        alt.push_bytes(e.c.image_alt)
+        bad = (e.c.bad >> 3) & 1 != 0
+    }
+    let w = at.at("width")
+    let h = at.at("height")
+    if e.c.images_as_html || (e.c.images_with_size && (w != NONE || h != NONE)) {
+        named(mut e, "<img src='", src, "' ")?
+        if w != NONE && at.has(w) { named(mut e, "width='", at.val(w), "' ")? }
+        if h != NONE && at.has(h) { named(mut e, "height='", at.val(h), "' ")? }
+        if alt.len() != 0 { named(mut e, "alt='", alt, "' ")? }
+        put(mut e, "/>")?
+        return true
+    }
+    let safe = std.bytes.Bytes.new()
+    escape_md(mut safe, alt)
+    if e.has_auto {
+        if e.c.images_to_alt && bad { fail Stop { code: E_TYPE } }
+        if e.c.images_to_alt && same(safe, e.auto) && absolute(e.auto) {
+            named(mut e, "<", safe, ">")?
+            e.empty_link = false
+            return true
+        }
+        open_link(mut e)?
+    }
+    if bad { fail Stop { code: E_TYPE } }
+    if e.c.images_to_alt {
+        put(mut e, safe)?
+        return false
+    }
+    named(mut e, "![", safe, "]")?
+    let t = std.bytes.Bytes.new()
+    if e.c.inline_links {
+        t.push_byte('(')
+        let j = at.at("href")
+        put_url(mut e, mut t, if j == NONE { src.view_range(0, 0) } else { at.val(j) })?
+        t.push_byte(')')
+    } else {
+        let n = reference(mut e, at)?
+        t.push_byte('[')
+        t.push_i64(n)
+        t.push_byte(']')
+    }
+    put(mut e, t)?
+    false
+}
+
+fn list_item(mut e: Eng, start: bool, style: Dict) needs { Py } fails { Stop } {
+    e.list_code_indent.clear()
+    pbr(mut e)?
+    if !start { return }
+    let t = std.bytes.Bytes.new()
+    if e.c.google_doc {
+        let n = nest_count(mut e, style)?
+        if n > 0x1000_0000 { fail Stop { code: E_MEMORY } }
+        let k: i64 = 0
+        while k < n {
+            t.push_str("  ")
+            k += 1
+        }
+        put(mut e, t)?
+    } else {
+        let outer: u8 = 0
+        for i in 0..e.list.len() {
+            e.list_code_indent.push_str(if outer == 2 { "   " } else { "  " })
+            outer = e.list[i].kind
+        }
+        t.push_bytes(e.list_code_indent)
+        put(mut e, t)?
+    }
+    let n = e.list.len()
+    let kind: u8 = if n == 0 { 1 } else { e.list[n - 1].kind }
+    t.clear()
+    if kind == 1 {
+        e.list_code_indent.push_str("  ")
+        if e.c.bad & 1 != 0 { fail Stop { code: E_TYPE } }
+        t.push_bytes(e.c.ul_item_mark)
+        t.push_byte(' ')
+        put(mut e, t)?
+    } else if kind == 2 {
+        e.list[n - 1].num.step(true)
+        e.list_code_indent.push_str("   ")
+        if e.c.digits != 0 && e.list[n - 1].num.digits.len() > e.c.digits { fail Stop { code: E_DIGITS } }
+        e.list[n - 1].num.push_to(mut t)
+        t.push_str(". ")
+        put(mut e, t)?
+    }
+    e.start = true
+}
+
+fn table_tag(mut e: Eng, name: [u8], start: bool) needs { Py } fails { Stop } {
+    let row = same(name, "tr")
+    let whole = name.len() > 2
+    let cell = !row && !whole
+    if e.c.ignore_tables {
+        if row && !start { soft_br(mut e)? }
+        return
+    }
+    if e.c.bypass_tables {
+        if start { soft_br(mut e)? }
+        if cell { named(mut e, if start { "<" } else { "\n</" }, name, if start { ">\n\n" } else { ">" })? } else { named(mut e, if start { "<" } else { "</" }, name, ">")? }
+        return
+    }
+    if whole {
+        if start { e.table_start = true }
+        if e.c.pad_tables {
+            if !start { soft_br(mut e)? }
+            let m = e.c.marker.clone()
+            named(mut e, if start { "<" } else { "</" }, m, ">")?
+            put(mut e, "  \n")?
+        }
+    }
+    if cell && start {
+        if e.split_next_td { put(mut e, "| ")? }
+        e.split_next_td = true
+        e.td_count += 1
+    }
+    if row && start { e.td_count = 0 }
+    if row && !start {
+        e.split_next_td = false
+        soft_br(mut e)?
+        if e.table_start {
+            let t = std.bytes.Bytes.new()
+            let k: i64 = 0
+            while k < e.td_count {
+                t.push_str(if k == 0 { "---" } else { "|---" })
+                k += 1
+            }
+            put(mut e, t)?
+            soft_br(mut e)?
+            e.table_start = false
+        }
+    }
+}

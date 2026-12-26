@@ -1,7 +1,6 @@
-# html2text-blood
+# html2text-blood: an html2text alternative in Blood for converting HTML to Markdown
 
-[html2text](https://github.com/Alir3z4/html2text) 2025.4.15 rewritten in Blood: it turns HTML into Markdown text.
-The names, arguments, defaults, results and errors are those of the original; only the import name differs.
+html2text-blood is an independent rewrite of [html2text](https://github.com/Alir3z4/html2text) 2025.4.15 in [Blood](https://github.com/anomalyco/blood) that converts HTML into Markdown text. It keeps the original names, arguments, defaults, results, errors, and command-line options under the import name `html2text_blood`, and installing the wheel also redirects `import html2text`. It is for Python users who want faster HTML-to-Markdown conversion while keeping existing html2text code, with the parser, converter, line wrapping, and table padding running in Blood through ctypes.
 
 ```python
 import html2text_blood as html2text
@@ -14,6 +13,8 @@ print(h.handle("<p>Hello, <a href='https://example.org'>world</a>!"))
 ```
 
 The command is `python -m html2text_blood [options] [file] [encoding]`, with the options of `html2text`.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Install
 
@@ -92,6 +93,20 @@ was busy with other work. Between runs of the benchmark the factors moved a lot 
 
 Each call from Blood to a Python method costs a few microseconds, so programs that override methods gain little.
 Peak memory of a process that converts the 1 MB document: 32.2 MB with html2text, 32.4 MB with this package.
+
+## Questions
+
+### Can html2text-blood replace html2text as a drop-in library?
+
+It passes all 196 of html2text's own tests with import html2text unchanged, and you can switch back per run using BLOOD_OFF=html2text. However, replacing regexes on config or absolute_url_matcher raises NotImplementedError, monkey-patching module functions like html2text.utils.escape_md has no effect, private html.parser counters are absent, and counters like quiet cap at 2^62. It is an independent derived work under GPL-3.0-or-later and is not affiliated with html2text.
+
+### How much faster is html2text-blood than html2text?
+
+In benchmarks measured by this project on an M4 Mac with Python 3.13, a mixed task took 0.253 ms versus 10.3 ms for html2text at 26 MB peak memory for both. In separate medians of 9 runs on Python 3.15.2, converting 1 MB took 15.4 ms versus 475 ms, though code that overrides Python methods gains little because each callback from Blood costs a few microseconds.
+
+### How do you install html2text-blood as an html2text replacement on macOS or Linux?
+
+On macOS 15 or later with Apple silicon, you can download the wheel from the latest release and install it with pip without needing Blood or a compiler. To build from source, you need Blood 0.0.23 and Python 3.9 or later to run ./build.sh, which writes a .dylib on macOS or .so on Linux.
 
 ## Licence
 
